@@ -820,9 +820,13 @@ def main():
                         # 偏导求边缘 → Otsu → 最大外轮廓面积（原口径）；
                         # 搜索窗用锁死的那块（search=0 不再外扩），读数才稳
                         part = find_part(last_source, box_crop, search=0.0,
-                                         thr=getattr(area_check, "edge_thr", None))
-                        if part is not None and getattr(area_check, "edge_thr", None) is None:
-                            area_check.edge_thr = part.get("thr")
+                                         thr=getattr(area_check, "edge_thr", None),
+                                         bright_thr=getattr(area_check, "bright_thr", None))
+                        if part is not None:
+                            if getattr(area_check, "edge_thr", None) is None:
+                                area_check.edge_thr = part.get("thr")
+                            if getattr(area_check, "bright_thr", None) is None:
+                                area_check.bright_thr = part.get("bright_thr")
                         area_visible = False
                         if part is not None:
                             # 只在零件摆到"标定位置 ±10%"时才判、才显示；
@@ -838,6 +842,34 @@ def main():
                             # 每 2 秒打一行实测值：判定不动时也能看到到底量到了什么
                             now_area = time.time()
                             if now_area - last_area_log >= 2.0 and area_check.calibrated:
+                                try:
+                                    # 调试图：左边原窗口+轮廓，右边边缘二值图，方便人眼挑错
+                                    wx, wy, ww, wh = part["window"]
+                                    win = last_source[wy:wy + wh, wx:wx + ww].copy()
+                                    contour = part.get("contour")
+                                    if contour is not None:
+                                        cv2.drawContours(win, [contour], -1, (0, 255, 0), 2)
+                                    cv2.putText(win, f"area {part['area']:.0f}",
+                                                (6, 20), cv2.FONT_HERSHEY_SIMPLEX,
+                                                0.55, (0, 255, 0), 1, cv2.LINE_AA)
+                                    material = part.get("material")
+                                    mask = None
+                                    if material is not None:
+                                        mask = (material.astype(np.uint8) * 255)
+                                    if mask is not None:
+                                        mask_bgr = cv2.cvtColor(mask, cv2.COLOR_GRAY2BGR)
+                                        hh = max(win.shape[0], mask_bgr.shape[0])
+                                        ww2 = win.shape[1] + mask_bgr.shape[1] + 8
+                                        canvas = np.zeros((hh, ww2, 3), np.uint8)
+                                        canvas[:win.shape[0], :win.shape[1]] = win
+                                        canvas[:mask_bgr.shape[0],
+                                               win.shape[1] + 8:] = mask_bgr
+                                    else:
+                                        canvas = win
+                                    cv2.imwrite("/tmp/area_debug.jpg", canvas,
+                                                [int(cv2.IMWRITE_JPEG_QUALITY), 88])
+                                except Exception:
+                                    pass
                                 last_area_log = now_area
                                 print(f"[缺陷] 实测面积 {area_check.area:.0f}"
                                       f"（基准 {area_check.ref:.0f}，"

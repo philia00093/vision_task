@@ -229,7 +229,7 @@ def bright_area(image, box, pad: float = 0.12) -> float:
 
 
 def find_part(image, box, search: float = DEFAULT_SEARCH, min_side: int = 8,
-              thr=None):
+              thr=None, bright_thr=None):
     """用检测框当**搜索窗**，在窗内用偏导自己找出零件的轮廓和边框。
 
     为什么不用检测框直接量：YOLO 的框每帧会抖 ±3 像素，框一紧就裁掉零件边缘，
@@ -257,7 +257,8 @@ def find_part(image, box, search: float = DEFAULT_SEARCH, min_side: int = 8,
     # CLAHE：局部对比度归一化。换灯/换角度时梯度幅值不再整体漂，
     # 标定帧定下的那个固定阈值才能一直有效
     clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
-    gray = clahe.apply(gray).astype(np.float32)
+    gray_u8 = clahe.apply(gray)
+    gray = gray_u8.astype(np.float32)
     gx = cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3)
     gy = cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=3)
     mag = cv2.magnitude(gx, gy)
@@ -288,7 +289,17 @@ def find_part(image, box, search: float = DEFAULT_SEARCH, min_side: int = 8,
     if best is None:
         return None
 
-    area = float(cv2.contourArea(best))
+    # 面积只算"零件材料"：外轮廓围起来的区域里，亮的那部分。
+    # 轮子辐条之间的空隙是背景（暗），不再算进面积里 —— 之前用 contourArea
+    # 把外轮廓整个圈起来（连空洞一起算），辐条间一旦连上/断开面积就跳。
+    sil = np.zeros(mask.shape, np.uint8)
+    cv2.drawContours(sil, [best], -1, 255, -1)
+    if bright_thr is None:
+        bright_thr, _ = cv2.threshold(gray_u8, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+        bright_thr = float(bright_thr)
+    material = (gray_u8 > bright_thr) & (sil > 0)
+    area = float(material.sum())
+    area = area if area > 0 else float(cv2.contourArea(best))
     bx, by, bw, bh = cv2.boundingRect(best)
     (mx, my), radius = cv2.minEnclosingCircle(best)
     return {
@@ -299,6 +310,11 @@ def find_part(image, box, search: float = DEFAULT_SEARCH, min_side: int = 8,
         "circle_area": float(np.pi * radius * radius),
         "window": (X1, Y1, X2 - X1, Y2 - Y1),
         "thr": thr,
+        "bright_thr": bright_thr,
+        "contour": best,
+        "mask": mask,
+        "sil": sil,
+        "material": material,
     }
 
 
