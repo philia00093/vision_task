@@ -846,9 +846,13 @@ def main():
                                     # 调试图：左边原窗口+轮廓，右边边缘二值图，方便人眼挑错
                                     wx, wy, ww, wh = part["window"]
                                     win = last_source[wy:wy + wh, wx:wx + ww].copy()
-                                    contour = part.get("contour")
-                                    if contour is not None:
-                                        cv2.drawContours(win, [contour], -1, (0, 255, 0), 2)
+                                    # 画"材料掩膜"的轮廓（就是实际参与面积的那块），
+                                    # 不再画边缘带的外沿（会整体偏外 2~3px）
+                                    mat = part.get("material")
+                                    if mat is not None:
+                                        cnts, _ = cv2.findContours(mat, cv2.RETR_EXTERNAL,
+                                                                   cv2.CHAIN_APPROX_SIMPLE)
+                                        cv2.drawContours(win, cnts, -1, (0, 255, 0), 2)
                                     cv2.putText(win, f"area {part['area']:.0f}",
                                                 (6, 20), cv2.FONT_HERSHEY_SIMPLEX,
                                                 0.55, (0, 255, 0), 1, cv2.LINE_AA)
