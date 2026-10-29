@@ -443,6 +443,11 @@ def main():
     last_display = None              # 上一帧显示内容，乱序时复用它而不是跳回实时帧
     last_matched = None              # 上一帧对齐到的检测（水位不足时复用）
     last_area_log = 0.0
+    area_ng_streak = 0          # 完整性当前连续不合格帧数
+    side_ng_streak = 0          # 罗盘当前连续装反帧数
+    area_ng_max = 0             # 本次会话里最长的一段连续不合格
+    side_ng_max = 0             # 本次会话里最长的一段连续装反
+    overall_verdict = None      # 总判定结果（点"判定"按钮后才有值）
     # ---- 接收缓冲的"一次性预充" ----
     # 启动阶段先攒够 --preroll 帧（约 0.1~0.3 秒）再开始出图，避免开局抖动/空跳；
     # 攒够之后这个判断就永久关掉，不再影响后续显示。
@@ -671,6 +676,8 @@ def main():
                         label, ratio = compass_side(view, target["box"])
                         if label is not None:
                             side_result = (label, ratio)
+                            side_ng_streak = side_ng_streak + 1 if label != "front" else 0
+                            side_ng_max = max(side_ng_max, side_ng_streak)
                     else:
                         side_result = None
 
@@ -686,6 +693,8 @@ def main():
                         sx2, sy2 = sx1 + sw_, sy1 + sh_
                         fx1, fy1, fw_, fh_ = _lay["button_finish"]
                         fx2, fy2 = fx1 + fw_, fy1 + fh_
+                        jx1, jy1, jw_, jh_ = _lay["button_judge"]
+                        jx2, jy2 = jx1 + jw_, jy1 + jh_
                         screw_rect = (bx1, by1, bx2, by2)  # 兼容旧变量
                         for tx, ty, pressed in touch.poll():
                             if not pressed:
@@ -703,6 +712,33 @@ def main():
                                         rod_dot.reset()
                                     print("[螺丝] 开始装配：统计圈数，目标 ≥ "
                                           f"{screw.min_turns:g} 圈", flush=True)
+                                continue
+                            if jx1 <= tx <= jx2 and jy1 <= ty <= jy2:
+                                # 总判定：所有检验连续错误不超过 10 帧，且步骤到 step3
+                                stage_num = -1
+                                if stage_result is not None:
+                                    lab = str(stage_result.get("label") or "")
+                                    if lab.startswith("step") and lab[4:].isdigit():
+                                        stage_num = int(lab[4:])
+                                if stage_num < 0:
+                                    stage_num = assembled_step
+                                bad = []
+                                if area_ng_max > 10:
+                                    bad.append(f"完整性曾连续不合格 {area_ng_max} 帧")
+                                if side_ng_max > 10:
+                                    bad.append(f"罗盘曾连续装反 {side_ng_max} 帧")
+                                if stage_num < 3:
+                                    bad.append(f"步骤只到 step{stage_num}")
+                                if bad and stage_num >= 0:
+                                    overall_verdict = "不合格"
+                                    print(f"[判定] 不合格：{'；'.join(bad)}", flush=True)
+                                elif stage_num <= 0:
+                                    overall_verdict = "未就绪"
+                                    print("[判定] 还没开始装（没有步骤信息）", flush=True)
+                                else:
+                                    overall_verdict = "合格"
+                                    print(f"[判定] 合格：步骤 step{stage_num}，"
+                                          f"完整性/罗盘均无连续错误", flush=True)
                                 continue
                             if fx1 <= tx <= fx2 and fy1 <= ty <= fy2:
                                 if screw.running:
@@ -853,6 +889,10 @@ def main():
                             was_ok = area_check.ok
                             area_check.push(part["area"])
                             area_visible = True
+                            if area_check.calibrated and area_check.judged > 0:
+                                area_ng_streak = (0 if area_check.ok
+                                                  else area_ng_streak + 1)
+                                area_ng_max = max(area_ng_max, area_ng_streak)
                             # 每 2 秒打一行实测值：判定不动时也能看到到底量到了什么
                             now_area = time.time()
                             if now_area - last_area_log >= 2.0 and area_check.calibrated:
@@ -1213,6 +1253,8 @@ def main():
                     if screw is not None and screw.state != "idle":
                         hud_rows.append(("圈数",
                                          f"{screw.turns:.2f}/{screw.min_turns:g}"))
+                    if overall_verdict:
+                        hud_rows.append(("判定", overall_verdict))
                     hud_step = ("待识别" if stage_result is None
                                 or stage_result.get("label") == "unknown"
                                 else stage_result["label"])
@@ -1302,6 +1344,7 @@ def main():
                                 "reset_rect": lay["button_reset"],
                                 "start_rect": lay["button_start"],
                                 "finish_rect": lay["button_finish"],
+                                "judge_rect": lay["button_judge"],
                                 "footer": f"{fps_now:.0f} fps   net {_rtt:.0f} ms"}
                     fb_screen.show(annotate, area=lay["video"], bg=hud.BG,
                                    overlay=lambda canvas, _i=hud_info: hud.draw(

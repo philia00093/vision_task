@@ -51,16 +51,18 @@ def layout(width: int, height: int) -> dict:
     bottom = (left, top + video_h + gap, width - left * 2, bottom_h)
     button_h = 58
     # 从右往左排：结束结算 / 重置标定 / 开始装配
-    finish_w, reset_w, start_w = 128, 106, 128
+    judge_w, finish_w, reset_w, start_w = 92, 112, 96, 116
     x_right = bottom[0] + bottom[2] - 8
     y_btn = bottom[1] + (bottom[3] - button_h) // 2
-    button_finish = (x_right - finish_w, y_btn, finish_w, button_h)
+    button_judge = (x_right - judge_w, y_btn, judge_w, button_h)
+    button_finish = (button_judge[0] - finish_w - 8, y_btn, finish_w, button_h)
     button_reset = (button_finish[0] - reset_w - 8, y_btn, reset_w, button_h)
     button_start = (button_reset[0] - start_w - 8, y_btn, start_w, button_h)
     button = button_start
     return {"video": video, "panel": panel, "bottom": bottom,
             "button": button, "button_reset": button_reset,
-            "button_start": button_start, "button_finish": button_finish}
+            "button_start": button_start, "button_finish": button_finish,
+            "button_judge": button_judge}
 
 
 def _chip(canvas, text, x, y, color, font, right=False, pad=8, bg=None):
@@ -125,7 +127,7 @@ def draw(canvas, info: dict, font_big=None, font_small=None) -> None:
         from edge.drawing import _measure_label as _ml
         text = f"完整性 {verdict}"
         tw = _ml(text, font_small)[0]
-        vx0, vy0 = bx + 356, by + 26
+        vx0, vy0 = bx + 306, by + 26
         cv2.rectangle(canvas, (vx0 - 6, vy0 - 4), (vx0 + tw + 6, vy0 + 34),
                       PANEL, -1)
         cv2.rectangle(canvas, (vx0 - 6, vy0 - 4), (vx0 + tw + 6, vy0 + 34),
@@ -135,7 +137,7 @@ def draw(canvas, info: dict, font_big=None, font_small=None) -> None:
           font_big, bg=PANEL)
     done = int(info.get("done", 0))
     for index in range(4):
-        cx_ = bx + 252 + index * 26
+        cx_ = bx + 208 + index * 24
         cy_ = by + bh // 2 + 6
         if index < done:
             cv2.circle(canvas, (cx_, cy_), 8, CYAN, 2, cv2.LINE_AA)
@@ -165,3 +167,4 @@ def draw(canvas, info: dict, font_big=None, font_small=None) -> None:
     _small_button(info.get("start_rect"), "装配中" if running else "开始装配", not running)
     _small_button(info.get("reset_rect"), "重置标定", True)
     _small_button(info.get("finish_rect"), "结束结算", running)
+    _small_button(info.get("judge_rect"), "判定", True)
