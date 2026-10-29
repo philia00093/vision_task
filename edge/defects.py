@@ -294,11 +294,26 @@ def find_part(image, box, search: float = DEFAULT_SEARCH, min_side: int = 8,
     # 把外轮廓整个圈起来（连空洞一起算），辐条间一旦连上/断开面积就跳。
     if bright_thr is None:
         bright_thr, _ = cv2.threshold(gray_u8, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
-        bright_thr = float(bright_thr)
+        # 抬高 12%：黄铜比平台亮得多，这样能把平台上的漫光/反光切掉
+        bright_thr = float(bright_thr) * 1.12
     # 材料 = 亮像素，并且只留**离窗心最近的那一大块**（防止把旁边的反光/别的零件算进来）
     bright = (gray_u8 > bright_thr).astype(np.uint8)
     bright = cv2.morphologyEx(bright, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
-    count, labels, stats, centroids = cv2.connectedComponentsWithStats(bright, 8)
+    # 只数**检测框里面**的亮像素：框外（含右上角的漫光/反光）一律不算。
+    # 框只用来限定范围，大小抖动不影响面积口径。
+    hh_, ww_ = bright.shape[:2]
+    inner = np.zeros((hh_, ww_), np.uint8)
+    inset_w = (x2 - x1) * 0.06
+    inset_h = (y2 - y1) * 0.06
+    ix1 = max(0, int(x1 - X1 + inset_w)); iy1 = max(0, int(y1 - Y1 + inset_h))
+    ix2 = min(ww_, int(np.ceil(x2 - X1 - inset_w))); iy2 = min(hh_, int(np.ceil(y2 - Y1 - inset_h)))
+    if ix2 > ix1 and iy2 > iy1:
+        inner[iy1:iy2, ix1:ix2] = 1
+        bright &= inner
+    # 先腐蚀一下再找连通域：把"漫光连到零件上的细细一条"切断，
+    # 选完主体再把这块膨胀回去，面积基本不变
+    eroded = cv2.erode(bright, np.ones((3, 3), np.uint8), iterations=2)
+    count, labels, stats, centroids = cv2.connectedComponentsWithStats(eroded, 8)
     material = np.zeros_like(bright)
     best_area, best_dist = 0, 1e18
     for index in range(1, count):
@@ -312,6 +327,8 @@ def find_part(image, box, search: float = DEFAULT_SEARCH, min_side: int = 8,
             chosen = index
     if best_area > 0:
         material = (labels == chosen).astype(np.uint8)
+        material = cv2.dilate(material, np.ones((3, 3), np.uint8), iterations=2)
+        material &= bright
     area = float(material.sum())
     sil = material
     bx, by, bw, bh = cv2.boundingRect(best)
