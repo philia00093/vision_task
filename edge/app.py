@@ -680,9 +680,17 @@ def main():
                         _lay = hud.layout(scr_w, scr_h)
                         bx1, by1, bw_, bh_ = _lay["button"]
                         bx2, by2 = bx1 + bw_, by1 + bh_
+                        rx1, ry1, rw_, rh_ = _lay["button_reset"]
+                        rx2, ry2 = rx1 + rw_, ry1 + rh_
                         screw_rect = (bx1, by1, bx2, by2)
                         for tx, ty, pressed in touch.poll():
                             if not pressed:
+                                continue
+                            if rx1 <= tx <= rx2 and ry1 <= ty <= ry2:
+                                if area_check is not None:
+                                    area_check.reset_calibration()
+                                    print("[缺陷] 手动重置标定：接下来 10 帧重新取基准",
+                                          flush=True)
                                 continue
                             if bx1 <= tx <= bx2 and by1 <= ty <= by2:
                                 if screw.running:
@@ -1285,6 +1293,7 @@ def main():
                     hud_info = {"rows": hud_rows, "step": hud_step, "done": hud_done,
                                 "btn_state": hud_btn_state, "btn_text": hud_btn_text,
                                 "ratio": hud_ratio, "verdict": hud_verdict,
+                                "reset_rect": lay["button_reset"],
                                 "footer": f"{fps_now:.0f} fps   net {_rtt:.0f} ms"}
                     fb_screen.show(annotate, area=lay["video"], bg=hud.BG,
                                    overlay=lambda canvas, _i=hud_info: hud.draw(

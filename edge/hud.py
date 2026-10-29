@@ -52,7 +52,10 @@ def layout(width: int, height: int) -> dict:
     button_w, button_h = 236, 60
     button = (bottom[0] + bottom[2] - button_w - 10,
               bottom[1] + (bottom[3] - button_h) // 2, button_w, button_h)
-    return {"video": video, "panel": panel, "bottom": bottom, "button": button}
+    reset_w = 108
+    button_reset = (button[0] - reset_w - 8, button[1], reset_w, button_h)
+    return {"video": video, "panel": panel, "bottom": bottom,
+            "button": button, "button_reset": button_reset}
 
 
 def _chip(canvas, text, x, y, color, font, right=False, pad=8, bg=None):
@@ -117,7 +120,7 @@ def draw(canvas, info: dict, font_big=None, font_small=None) -> None:
         from edge.drawing import _measure_label as _ml
         text = f"完整性 {verdict}"
         tw = _ml(text, font_small)[0]
-        vx0, vy0 = bx + 470, by + 26
+        vx0, vy0 = bx + 418, by + 26
         cv2.rectangle(canvas, (vx0 - 6, vy0 - 4), (vx0 + tw + 6, vy0 + 34),
                       PANEL, -1)
         cv2.rectangle(canvas, (vx0 - 6, vy0 - 4), (vx0 + tw + 6, vy0 + 34),
@@ -152,6 +155,16 @@ def draw(canvas, info: dict, font_big=None, font_small=None) -> None:
     text_w = _measure_label(text, font_small)[0]
     _chip(canvas, text, x + (w + text_w) // 2, y + (h - 30) // 2,
           WHITE if active else DIM, font_small, right=True, bg=PANEL)
+    # 重置标定按钮
+    rx, ry, rw, rh = info.get("reset_rect") or (0, 0, 0, 0)
+    if rw > 0:
+        cv2.rectangle(canvas, (rx, ry), (rx + rw, ry + rh), PANEL, -1)
+        cv2.rectangle(canvas, (rx, ry), (rx + rw, ry + rh), LINE, 1, cv2.LINE_AA)
+        from edge.drawing import _measure_label as _ml2
+        label = "重置标定"
+        lw = _ml2(label, font_small)[0]
+        _chip(canvas, label, rx + (rw + lw) // 2, ry + (rh - 30) // 2, DIM,
+              font_small, right=True, bg=PANEL)
     ratio = float(info.get("ratio", 0.0))
     if active and ratio > 0:
         cv2.rectangle(canvas, (x + 10, y + h - 8), (x + w - 10, y + h - 4), (40, 46, 56), -1)

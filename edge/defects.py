@@ -184,6 +184,21 @@ class AreaChecker:
             self.failed += 1
         return self.area, self.ratio, self.ok
 
+    def reset_calibration(self) -> None:
+        """重新标定：清掉基准和所有锁死的参数，接下来 10 帧重新取基准。"""
+        self.ref = None
+        self.samples.clear()
+        self._calib_buf.clear()
+        self.pending = 0
+        self.ok = True
+        self.area = 0.0
+        self.ratio = 0.0
+        self.judged = 0
+        self.failed = 0
+        for name in ("size", "roi_center", "edge_thr", "bright_thr"):
+            if hasattr(self, name):
+                setattr(self, name, None)
+
     def describe(self) -> str:
         if not self.calibrated:
             return f"{self.name} 面积：标定中 {len(self._calib_buf)}/{self.calib}"
