@@ -1382,9 +1382,11 @@ def main():
                         hud_verdict = (f"{'合格' if integrity_locked[0] else '不合格'} "
                                        f"{integrity_locked[1]*100:+.1f}%")
                     hud_rows.append(("完整性", hud_verdict or "—"))
-                    if screw is not None and screw.state != "idle":
+                    if screw is not None:
+                        # 圈数固定显示在右侧（没开始就写 —），不再时有时无
                         hud_rows.append(("圈数",
-                                         f"{screw.turns:.2f}/{screw.min_turns:g}"))
+                                         (f"{screw.turns:.2f} / {screw.min_turns:g}"
+                                          if screw.state != "idle" else "—")))
                     if overall_verdict:
                         hud_rows.append(("判定", overall_verdict))
                     hud_step = ("待识别" if stage_result is None
