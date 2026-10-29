@@ -671,16 +671,30 @@ def main():
                             zone["kp_ratio"] = best
                     # ---- 罗盘正反：有 compass 检测就判一次（相对亮度比，抗光照）----
                 if screw is not None:
-                    target = next((d for d in detections
-                                   if d["name"] == "compass" and not d.get("predicted")), None)
-                    if target is not None:
-                        label, ratio = compass_side(view, target["box"])
+                    # 只看**装配区里**的罗盘：物料区那颗还没装，判它没意义
+                    zone_asm = (tuple(args.stage_region) if args.stage_region
+                                else tracker_zones.region("装配区"))
+
+                    def _in_asm(box):
+                        if zone_asm is None:
+                            return False
+                        ax_, ay_, aw_, ah_ = zone_asm
+                        cx_ = (box[0] + box[2]) * 0.5
+                        cy_ = (box[1] + box[3]) * 0.5
+                        return ax_ <= cx_ <= ax_ + aw_ and ay_ <= cy_ <= ay_ + ah_
+
+                    asm_parts = [d for d in detections
+                                 if not d.get("predicted") and _in_asm(d["box"])]
+                    top_on = any(d["name"] == "top" for d in asm_parts)
+                    asm_compass = next((d for d in asm_parts if d["name"] == "compass"), None)
+                    # 顶盖还没盖上的时候判一次，判出来就**锁住**：
+                    # 顶盖一盖上罗盘看不见了，提示不能跟着消失
+                    if not top_on and asm_compass is not None:
+                        label, ratio = compass_side(view, asm_compass["box"])
                         if label is not None:
                             side_result = (label, ratio)
                             side_ng_streak = side_ng_streak + 1 if label != "front" else 0
                             side_ng_max = max(side_ng_max, side_ng_streak)
-                    else:
-                        side_result = None
 
                 # ---- 触摸按钮 + 支撑杆计转（本机逻辑，不走网络）----
                     if touch is not None and screw is not None:
@@ -1269,13 +1283,18 @@ def main():
 
                 if detect:
                     hud_rows = [("工位", tracker_zones.machine_state())]
-                    if stage_result is not None and stage_result.get("label") != "unknown":
-                        hud_rows.append(("步骤", stage_result["label"]))
-                    if side_result is not None:
-                        hud_rows.append(("罗盘", "正面" if side_result[0] == "front" else "装反"))
+                    hud_rows.append(("步骤", "—" if (stage_result is None
+                                                   or stage_result.get("label") == "unknown")
+                                     else stage_result["label"]))
+                    hud_rows.append(("罗盘", "—" if side_result is None
+                                     else ("正面" if side_result[0] == "front" else "装反")))
                     if (area_check is not None and area_check.judged > 0 and area_visible):
                         hud_verdict = (f"{'合格' if area_check.ok else '不合格'} "
                                        f"{area_check.ratio*100:+.1f}%")
+                    elif area_check is not None and area_check.calibrated:
+                        hud_verdict = "—"
+                    # 面板里固定一行"完整性"，没数据就写 ——（提示区不能时有时无）
+                    hud_rows.append(("完整性", hud_verdict or "—"))
                     if screw is not None and screw.state != "idle":
                         hud_rows.append(("圈数",
                                          f"{screw.turns:.2f}/{screw.min_turns:g}"))
