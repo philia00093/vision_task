@@ -856,10 +856,7 @@ def main():
                                     cv2.putText(win, f"area {part['area']:.0f}",
                                                 (6, 20), cv2.FONT_HERSHEY_SIMPLEX,
                                                 0.55, (0, 255, 0), 1, cv2.LINE_AA)
-                                    material = part.get("material")
-                                    mask = None
-                                    if material is not None:
-                                        mask = (material.astype(np.uint8) * 255)
+                                    mask = part.get("mask")
                                     if mask is not None:
                                         mask_bgr = cv2.cvtColor(mask, cv2.COLOR_GRAY2BGR)
                                         hh = max(win.shape[0], mask_bgr.shape[0])

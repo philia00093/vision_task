@@ -295,7 +295,7 @@ def find_part(image, box, search: float = DEFAULT_SEARCH, min_side: int = 8,
     if bright_thr is None:
         bright_thr, _ = cv2.threshold(gray_u8, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
         # 抬高 12%：黄铜比平台亮得多，这样能把平台上的漫光/反光切掉
-        bright_thr = float(bright_thr) * 1.12
+        bright_thr = float(bright_thr) * 1.00
     # 材料 = 亮像素，并且只留**离窗心最近的那一大块**（防止把旁边的反光/别的零件算进来）
     bright = (gray_u8 > bright_thr).astype(np.uint8)
     bright = cv2.morphologyEx(bright, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
@@ -329,8 +329,11 @@ def find_part(image, box, search: float = DEFAULT_SEARCH, min_side: int = 8,
         material = (labels == chosen).astype(np.uint8)
         material = cv2.dilate(material, np.ones((3, 3), np.uint8), iterations=2)
         material &= bright
-    area = float(material.sum())
-    sil = material
+    # 面积口径 = **边缘像素总数**（偏导超过阈值的那部分）：
+    # 漫光是平滑渐变，Sobel 响应很小；零件边缘是硬边，响应大。
+    # 所以这个口径天生不怕漫光，缺齿/缺块会直接少一截边缘。
+    area = float((mask > 0).sum())
+    sil = mask
     bx, by, bw, bh = cv2.boundingRect(best)
     (mx, my), radius = cv2.minEnclosingCircle(best)
     return {
