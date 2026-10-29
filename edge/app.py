@@ -1058,8 +1058,28 @@ def main():
                         color = {"idle": (200, 120, 0), "running": (0, 180, 220),
                                  "ok": (0, 170, 0), "ng": (0, 0, 220)}.get(screw.state,
                                                                          (200, 120, 0))
-                        cv2.rectangle(view, (bx1, by1), (bx2, by2), color, -1)
-                        cv2.rectangle(view, (bx1, by1), (bx2, by2), (255, 255, 255), 2)
+                        # 圆角实心按钮（矩形 + 四个角圆），比直角块干净
+                        radius = 20
+                        cv2.rectangle(view, (bx1 + radius, by1), (bx2 - radius, by2),
+                                      color, -1)
+                        cv2.rectangle(view, (bx1, by1 + radius), (bx2, by2 - radius),
+                                      color, -1)
+                        for cx_ in (bx1 + radius, bx2 - radius):
+                            for cy_ in (by1 + radius, by2 - radius):
+                                cv2.circle(view, (cx_, cy_), radius, color, -1, cv2.LINE_AA)
+                        cv2.rectangle(view, (bx1 + radius, by1), (bx2 - radius, by1 + 2),
+                                      (255, 255, 255), -1)
+                        cv2.rectangle(view, (bx1 + radius, by2 - 2), (bx2 - radius, by2),
+                                      (30, 34, 40), -1)
+                        # 圈数进度条：拧到目标圈数就满格
+                        ratio = min(1.0, max(0.0, screw.turns / max(screw.min_turns, 1e-6)))
+                        pb_x1, pb_x2 = bx1 + 26, bx2 - 26
+                        pb_y1, pb_y2 = by2 - 36, by2 - 20
+                        cv2.rectangle(view, (pb_x1, pb_y1), (pb_x2, pb_y2), (20, 24, 30), -1)
+                        if ratio > 0:
+                            cv2.rectangle(view, (pb_x1, pb_y1),
+                                          (pb_x1 + int((pb_x2 - pb_x1) * ratio), pb_y2),
+                                          (90, 220, 120), -1)
                         if screw.state == "idle":
                             btn_text = "开始装配支撑杆"
                         elif screw.state == "running":
@@ -1068,8 +1088,8 @@ def main():
                             btn_text = f"完成 {screw.turns:.2f} 圈 合格"
                         else:
                             btn_text = f"不合格 只转 {screw.turns:.2f} 圈"
-                        draw_text_box(view, btn_text, bx1 + 18, by1 + 18, color,
-                                      font=label_font)
+                        draw_text_box(view, btn_text, bx1 + 26, by1 + 16,
+                                      (255, 255, 255), font=label_font)
 
                 if area_check is not None and area_check.judged > 0 and area_visible:
                     # 固定占第 1 行（第 0 行是工位状态），行高固定 → 不会重叠
@@ -1080,7 +1100,7 @@ def main():
                 # 罗盘正反：第 3 行（0=状态 1=零件完整性 2=装配步数）
                 if side_result is not None:
                     side_label, side_ratio = side_result
-                    side_text = ("罗盘 正面 ✓" if side_label == "front" else "罗盘 装反 ✗")
+                    side_text = ("罗盘 正面 合格" if side_label == "front" else "罗盘 装反 不合格")
                     draw_area_verdict(view, side_text, ok=(side_label == "front"),
                                       font=verdict_font or label_font,
                                       top=status_height, row=3)
@@ -1151,53 +1171,33 @@ def main():
                     gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
                     sharpness = float(cv2.Laplacian(gray, cv2.CV_64F).var())
                     brightness = float(small.mean())
-                status = (f"RIGHT EYE {view.shape[1]}x{view.shape[0]} {info['fourcc']} | "
-                          f"fps {fps_now:.1f} | mean {brightness:.0f} | sharp {sharpness:.1f}")
+                status = (f"{view.shape[1]}x{view.shape[0]} {info['fourcc']} | "
+                          f"fps {fps_now:.1f}")
+                status_right = f"mean {brightness:.0f} | sharp {sharpness:.1f}"
                 if detect:
-                    # 状态栏是 cv2.putText 画的，画不了中文（会变成 ??????），所以用英文。
-                    # L/R 后面两个数是"暗色可见比 / 亮占比增量"；pred=预测框数量，
-                    # yolo=上次推理耗时（Pi 上调 --yolo-interval / --yolo-imgsz 就看这个数）
-                    # 阶段放在最前面：状态栏一行放不下时，后面被裁掉的只会是
-                    # L/R 这些调试量，阶段这个"当前装到第几步"必须始终看得见。
+                    # 状态栏用 cv2.putText（画不了中文），只放 ASCII 调试量；
+                    # 左段是"画面/识别"，右段是"网络/服务"，右边右对齐不会被裁掉。
                     if area_check is not None and area_check.calibrated:
-                        status += (f" | cmp {area_check.area:.0f}"
-                                   f" {area_check.ratio*100:+.1f}%"
+                        status += (f" | cmp {area_check.ratio*100:+.1f}%"
                                    f" {'OK' if area_check.ok else 'NG'}")
-                    if stage is not None:
-                        if stage_result is None:
-                            status += " | st -"
-                        else:
-                            status += (f" | st {stage_result['label'].replace('step', '')}"
-                                       f" {stage_result['score']:.2f}"
-                                       f" {stage_result.get('method', '')[:1]}"
-                                       f"kp{stage_result.get('kp', 0)}"
-                                       f" {stage_cost:.0f}ms")
-                    status += (f" | trays {len(tracker_zones.drawable())}"
-                               f" | parts {len(detections)}")
+                    if stage_result is not None:
+                        status += (f" | st {stage_result['label'].replace('step', '')}"
+                                   f" {stage_result['score']:.2f}")
+                    status += f" | parts {len(detections)}"
                     if tracker_parts is not None and tracker_parts.enabled:
                         remote = tracker_parts.runner.remote
                         if remote is not None:
-                            # 本机耗时不代表什么，真正要看的是"整轮往返"和"掉帧数"
-                            status += (f" | net {remote.round_trip_ms:.0f}ms"
-                                       f" win{remote.window} fly{remote.inflight}"
-                                       f" drop {remote.dropped}")
+                            status_right = (f"net {remote.round_trip_ms:.0f}ms"
+                                            f" fly{remote.inflight}"
+                                            f" drop{remote.dropped}")
                             if remote.wire_format == "binary":
-                                # 下行帧里电脑端报的：装配步数 + 3 个布尔（b101 = 1,0,1）
-                                status += (f" | srv step{remote.step}"
-                                           f" b{''.join(str(v) for v in remote.flags)}"
-                                           f" {remote.last_cost_ms:.0f}ms")
+                                status_right += (f" | srv step{remote.step}"
+                                                 f" b{''.join(str(v) for v in remote.flags)}"
+                                                 f" {remote.last_cost_ms:.0f}ms")
                         else:
-                            status += f" | yolo {tracker_parts.last_cost_ms:.0f}ms"
-                    if tracker_zones.locked:
-                        left, right = tracker_zones.zones
-                        # 后两数是"手在该区域占的比例"，物料区那个 ≥ --hand-cover 就判取料中
-                        status += (f" | L{left['visible_ratio']:.2f}/"
-                                   f"{left.get('hand_ratio', 0):.2f}"
-                                   f" R{right['visible_ratio']:.2f}/"
-                                   f"{right.get('hand_ratio', 0):.2f}")
-                # 状态栏就地画在 view 上并盖掉刚才的占位黑条；
-                # draw_overlay 返回的是高度（int），图像仍是 view 本身
-                draw_overlay(view, status)
+                            status_right = f"yolo {tracker_parts.last_cost_ms:.0f}ms"
+                # 状态栏就地画在 view 上并盖掉刚才的占位黑条
+                draw_overlay(view, status, status_right)
                 annotate = view
 
                 if detect:

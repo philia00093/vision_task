@@ -12,15 +12,23 @@ from edge.constants import (CJK_FONTS, DEFAULT_LINE_WIDTH, LABEL_FONT_SIZE, STAG
                             STATE_COLOR, TRAIL_COLOR)
 
 
-def draw_overlay(image, text, height=30):
-    """在 image 上就地画顶部状态栏。
+def draw_overlay(image, text, right_text="", height=36):
+    """顶部状态栏：深色条 + 底部强调线 + 左右两段文字（右侧右对齐）。
 
     注意：为了不与标签定位混淆，本函数返回**状态栏高度**（int），不返回图像。
     需要图像的地方直接用传入的 image（它是就地修改的）。
     """
-    cv2.rectangle(image, (0, 0), (image.shape[1], height), (0, 0, 0), -1)
-    cv2.putText(image, text, (8, int(height * 0.72)), cv2.FONT_HERSHEY_SIMPLEX, 0.6,
-                (0, 255, 255), 1, cv2.LINE_AA)
+    width = image.shape[1]
+    cv2.rectangle(image, (0, 0), (width, height), (16, 20, 26), -1)
+    cv2.line(image, (0, height - 3), (width, height - 3), (0, 176, 255), 2, cv2.LINE_AA)
+    base_y = int(height * 0.70)
+    if text:
+        cv2.putText(image, text, (12, base_y), cv2.FONT_HERSHEY_SIMPLEX, 0.55,
+                    (226, 231, 238), 1, cv2.LINE_AA)
+    if right_text:
+        (tw, _), _ = cv2.getTextSize(right_text, cv2.FONT_HERSHEY_SIMPLEX, 0.5, 1)
+        cv2.putText(image, right_text, (max(12, width - tw - 12), base_y),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.5, (150, 158, 168), 1, cv2.LINE_AA)
     return height
 
 def load_cjk_font(size=LABEL_FONT_SIZE):
@@ -56,10 +64,46 @@ def _draw_ascii_label(image, text, x, y, color, pad=4, right=False):
     return image
 
 
-def draw_text_box(image, text, x, y, color, font=None, pad=4, right=False):
-    """在 (x, y) 画一个底色实心、文字为黑的中文标签块。
+PILL_BG = (26, 30, 38)          # 胶囊底色（BGR）：深灰蓝，比纯黑柔和
+PILL_RADIUS = 7
 
-    cv2.putText 不能画中文（会渲染成 ???），所以用 PIL 渲染后贴回 BGR 图。
+
+def _pill_patch(text, color, font, pad=6, radius=PILL_RADIUS):
+    """渲染一枚圆角胶囊：深色底 + 彩色描边 + 彩色文字。按 (文字,颜色,字号) 缓存。"""
+    key = (text, tuple(int(c) for c in color), font.size, pad, radius)
+    cached = _LABEL_CACHE.get(key)
+    if cached is not None:
+        return cached
+    try:
+        from PIL import Image, ImageDraw
+    except ImportError:
+        return None
+    probe = Image.new("RGB", (8, 8))
+    left, top, right, bottom = ImageDraw.Draw(probe).textbbox((0, 0), text, font=font)
+    tw, th = max(1, right - left), max(1, bottom - top)
+    w, h = tw + pad * 2 + 2, th + pad * 2 + 2
+    edge = (int(color[2]), int(color[1]), int(color[0]))       # BGR → RGB（描边）
+    fg = (238, 242, 248)                                        # 文字统一近白，比彩字清楚
+    bg = (PILL_BG[2], PILL_BG[1], PILL_BG[0])
+    patch = Image.new("RGB", (w, h), bg)
+    draw = ImageDraw.Draw(patch)
+    try:
+        draw.rounded_rectangle([0, 0, w - 1, h - 1], radius=radius, fill=bg,
+                               outline=edge, width=2)
+    except Exception:                                            # 老 Pillow 没有圆角
+        draw.rectangle([0, 0, w - 1, h - 1], fill=bg, outline=edge, width=2)
+    draw.text((pad - left + 1, pad - top + 1), text, font=font, fill=fg)
+    cached = cv2.cvtColor(np.array(patch), cv2.COLOR_RGB2BGR)
+    if len(_LABEL_CACHE) > 400:                                  # 圈数这类文字每帧都在变
+        _LABEL_CACHE.clear()
+    _LABEL_CACHE[key] = cached
+    return cached
+
+
+def draw_text_box(image, text, x, y, color, font=None, pad=6, right=False):
+    """在 (x, y) 画一枚中文胶囊标签（圆角、深底、彩色描边与文字）。
+
+    cv2.putText 不能画中文（会渲染成 ???），所以用 PIL 渲染后贴回 BGR 图；
     渲染结果按 (文本, 颜色, 字号) 缓存，实时循环里几乎不产生额外开销。
     right=True 时 x 视为贴片右边缘（用于贴画面右边的提示）。
     """
@@ -71,52 +115,34 @@ def draw_text_box(image, text, x, y, color, font=None, pad=4, right=False):
         return image
     if font is None:
         # 没有中文字体（树莓派上常见）：用 cv2 画英文兜底，别让标签整块消失。
-        # 中文渲染不出来就打成 "?"，至少位置/数值还在。
         return _draw_ascii_label(image, text, x, y, color, pad, right)
 
-    key = (text, tuple(int(c) for c in color), font.size)
-    cached = _LABEL_CACHE.get(key)
+    cached = _pill_patch(text, color, font, pad)
     if cached is None:
-        try:
-            from PIL import Image, ImageDraw
-        except ImportError:
-            return image
-        # 先量文字尺寸
-        probe = Image.new("RGB", (8, 8))
-        left, top, right, bottom = ImageDraw.Draw(probe).textbbox((0, 0), text, font=font)
-        width, height = max(1, right - left), max(1, bottom - top)
-        # 字的颜色按底色亮度自动选：深色底（蓝/红/绿）配白字，浅色底配黑字。
-        # 以前固定黑字，蓝框上缩到 9px 就只剩一团黑块 —— 屏上看着就是"乱码"。
-        bg_b, bg_g, bg_r = (float(c) for c in color[:3])
-        dark_bg = (0.114 * bg_b + 0.587 * bg_g + 0.299 * bg_r) < 140
-        fg = (255, 255, 255) if dark_bg else (0, 0, 0)
-        patch = Image.new("RGB", (width + pad * 2, height + pad * 2),
-                          (int(color[2]), int(color[1]), int(color[0])))   # BGR → RGB
-        ImageDraw.Draw(patch).text((pad - left, pad - top), text, font=font, fill=fg)
-        cached = cv2.cvtColor(np.array(patch), cv2.COLOR_RGB2BGR)
-        _LABEL_CACHE[key] = cached
+        return _draw_ascii_label(image, text, x, y, color, pad, right)
 
     height, width = image.shape[:2]
     patch_h, patch_w = cached.shape[:2]
     if right:
-        x = int(x) - patch_w                     # 右对齐：x 是贴片右边缘
+        x = int(x) - patch_w + pad                       # 右对齐：x 是贴片右边缘
     else:
-        # 左对齐：框太靠画面左边缘时标签会溢出，往右挪到刚好放得下
         x = max(0, min(int(x), max(0, width - patch_w)))
     x = max(0, min(x, max(0, width - patch_w)))
     y = max(0, min(int(y), max(0, height - patch_h)))
     image[y:y + patch_h, x:x + patch_w] = cached
     return image
 
+
 def _measure_label(text, font):
-    """量出标签贴片尺寸（与 draw_text_box 的贴片一致）。"""
+    """量出胶囊贴片尺寸（与 draw_text_box 一致，行高排布靠它）。"""
     try:
         from PIL import Image, ImageDraw
     except ImportError:
         return 0, 0
     probe = Image.new("RGB", (8, 8))
     left, top, right, bottom = ImageDraw.Draw(probe).textbbox((0, 0), text, font=font)
-    return max(1, right - left) + 8, max(1, bottom - top) + 8
+    return max(1, right - left) + 14, max(1, bottom - top) + 14
+
 
 def draw_zone(image, x1, y1, x2, y2, name, color, font=None, top_margin=0, thickness=None):
     """画一个区域框 + 左上角标签。每个区域只画一层框，不额外加装饰框。"""
