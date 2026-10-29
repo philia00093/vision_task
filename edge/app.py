@@ -692,18 +692,17 @@ def main():
                                         import math as _math
                                         from edge.rod_dot import circumcenter
                                         pts3 = [tuple(calib_pts[i]) for i in range(3)]
-                                        spread = min(_math.dist(pts3[0], pts3[1]),
-                                                     _math.dist(pts3[1], pts3[2]),
-                                                     _math.dist(pts3[0], pts3[2]))
+                                        # 偏心半径本来就小（实测 10px 左右），所以不能按"点间距"
+                                        # 判断好坏；改用三点围成的面积：面积太小=共线，才拒绝
+                                        area2 = abs((pts3[1][0] - pts3[0][0]) * (pts3[2][1] - pts3[0][1]) -
+                                                    (pts3[2][0] - pts3[0][0]) * (pts3[1][1] - pts3[0][1]))
                                         center = circumcenter(*pts3)
                                         radius = (_math.dist(center, pts3[0])
                                                   if center is not None else 0.0)
-                                        if center is None or spread < 25 or not (20 <= radius <= 200):
-                                            # 三点挨得太近/几乎共线：算出来的圆心没有意义，
-                                            # 宁可拒绝也别拿它去锁死（会把轴心定到红点旁边 8px）
-                                            calib_msg = "三点太近，转开再标"
-                                            print(f"[红点] 标定被拒绝：点 {pts3} 最小间距 "
-                                                  f"{spread:.0f}px 半径 {radius:.0f}px", flush=True)
+                                        if center is None or area2 < 12 or not (3 <= radius <= 150):
+                                            calib_msg = "三点太挤/共线，重标"
+                                            print(f"[红点] 标定被拒绝：点 {pts3} 面积 {area2:.0f} "
+                                                  f"半径 {radius:.1f}px", flush=True)
                                         else:
                                             rod_dot.set_center(*center)
                                             calib_msg = (f"圆心 ({center[0]:.0f},"

@@ -192,7 +192,7 @@ class RodDot:
         spread = float(angles.max() - angles.min())
         while spread > 2 * math.pi:
             spread -= 2 * math.pi
-        if spread < math.radians(60):
+        if spread < math.radians(30):
             return None
         x, y = pts[:, 0], pts[:, 1]
         A = np.column_stack([2.0 * x, 2.0 * y, np.ones(len(x))])
@@ -206,7 +206,7 @@ class RodDot:
         if r2 <= 1.0:
             return None
         radius = math.sqrt(r2)
-        if not (20.0 <= radius <= 120.0):
+        if not (3.0 <= radius <= 200.0):
             return None
         return (cx, cy)
 
