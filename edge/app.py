@@ -571,6 +571,13 @@ def main():
 
                 # ---------------- 零件：每 --yolo-interval 帧跑一次 YOLO + 每帧卡尔曼预测 ----
                 submitted_now = False
+                stage_num = -1
+                if stage_result is not None:
+                    _lab = str(stage_result.get("label") or "")
+                    if _lab.startswith("step") and _lab[4:].isdigit():
+                        stage_num = int(_lab[4:])
+                if stage_num < 0:
+                    stage_num = assembled_step
                 hud_rows = []
                 hud_step = "待识别"
                 hud_done = 0
@@ -723,7 +730,10 @@ def main():
                                           flush=True)
                                 continue
                             if sx1 <= tx <= sx2 and sy1 <= ty <= sy2:
-                                if not screw.running:
+                                if stage_num >= 2:
+                                    print(f"[螺丝] 现在到 step{stage_num} 了，"
+                                          f"计圈只在 step2 之前", flush=True)
+                                elif not screw.running:
                                     screw.start()
                                     if rod_dot is not None:
                                         rod_dot.reset()
@@ -884,7 +894,8 @@ def main():
                 if hand_present or assembly_started:
                     area_visible = False
                 if (area_check is not None and submitted_now and last_source is not None
-                        and not assembly_started and not hand_present):
+                        and not assembly_started and not hand_present
+                        and stage_num <= 0):            # 完整性只在 step0 之前测
                     target = next((d for d in detections
                                    if d["name"] == "compass" and not d.get("predicted")), None)
                     if target is not None:
@@ -1139,7 +1150,7 @@ def main():
                         sync_misses += 1
 
                 # ---- 红点偏心计圈：杆子上贴了红点，点绕轴心画圆，角度累加就是圈数 ----
-                if rod_dot is not None and screw is not None:
+                if rod_dot is not None and screw is not None and stage_num < 2:
                     now_dot = time.time()
                     if now_dot - rod_dot_ts >= 1.0 / max(1.0, args.rod_fps):
                         rod_dot_ts = now_dot
