@@ -51,18 +51,19 @@ def layout(width: int, height: int) -> dict:
     bottom = (left, top + video_h + gap, width - left * 2, bottom_h)
     button_h = 58
     # 从右往左排：结束结算 / 重置标定 / 开始装配
-    judge_w, finish_w, reset_w, start_w = 92, 112, 96, 116
+    rec_w, judge_w, finish_w, reset_w, start_w = 80, 68, 74, 78, 84
     x_right = bottom[0] + bottom[2] - 8
     y_btn = bottom[1] + (bottom[3] - button_h) // 2
-    button_judge = (x_right - judge_w, y_btn, judge_w, button_h)
-    button_finish = (button_judge[0] - finish_w - 8, y_btn, finish_w, button_h)
-    button_reset = (button_finish[0] - reset_w - 8, y_btn, reset_w, button_h)
-    button_start = (button_reset[0] - start_w - 8, y_btn, start_w, button_h)
+    button_record = (x_right - rec_w, y_btn, rec_w, button_h)
+    button_judge = (button_record[0] - judge_w - 6, y_btn, judge_w, button_h)
+    button_finish = (button_judge[0] - finish_w - 6, y_btn, finish_w, button_h)
+    button_reset = (button_finish[0] - reset_w - 6, y_btn, reset_w, button_h)
+    button_start = (button_reset[0] - start_w - 6, y_btn, start_w, button_h)
     button = button_start
     return {"video": video, "panel": panel, "bottom": bottom,
             "button": button, "button_reset": button_reset,
             "button_start": button_start, "button_finish": button_finish,
-            "button_judge": button_judge}
+            "button_judge": button_judge, "button_record": button_record}
 
 
 def _chip(canvas, text, x, y, color, font, right=False, pad=8, bg=None):
@@ -164,7 +165,9 @@ def draw(canvas, info: dict, font_big=None, font_small=None) -> None:
               WHITE if active else DIM, font_small, right=True, bg=PANEL)
 
     running = info.get("btn_state") == "running"
-    _small_button(info.get("start_rect"), "装配中" if running else "开始装配", not running)
-    _small_button(info.get("reset_rect"), "重置标定", True)
-    _small_button(info.get("finish_rect"), "结束结算", running)
+    _small_button(info.get("start_rect"), "计圈" if running else "开始", not running)
+    _small_button(info.get("reset_rect"), "标定", True)
+    _small_button(info.get("finish_rect"), "结束", running)
     _small_button(info.get("judge_rect"), "判定", True)
+    recording = bool(info.get("recording"))
+    _small_button(info.get("record_rect"), "停止" if recording else "录制", recording)

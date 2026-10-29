@@ -39,6 +39,78 @@ from edge.defects import compass_side       # 罗盘正反：只在电脑端算�
 
 # 保存"干净帧"的目录：存的是树莓派上传的原始 JPEG，**没有任何画框**
 SNAPSHOT_DIR = Path(__file__).resolve().parent.parent / "output" / "snapshots"
+# 装配录像目录
+VIDEO_DIR = Path(__file__).resolve().parent.parent / "output" / "videos"
+
+
+class Recorder:
+    """把收到的帧按固定帧率写成 mp4（默认 12 帧/秒），存在电脑上。
+
+    不需要额外进程：服务端每帧都解码了图像，录制时直接复用。
+    """
+
+    def __init__(self, fps: float = 12.0):
+        self.fps = max(1.0, float(fps))
+        self.writer = None
+        self.path = None
+        self.frames = 0
+        self.last = 0.0
+        self.lock = threading.Lock()
+
+    @property
+    def active(self) -> bool:
+        return self.writer is not None
+
+    def start(self) -> dict:
+        with self.lock:
+            if self.writer is not None:
+                return {"ok": True, "path": str(self.path), "frames": self.frames}
+            VIDEO_DIR.mkdir(parents=True, exist_ok=True)
+            self.path = VIDEO_DIR / f"装配_{time.strftime('%Y%m%d_%H%M%S')}.mp4"
+            self.writer = cv2.VideoWriter(str(self.path),
+                                          cv2.VideoWriter_fourcc(*"mp4v"),
+                                          self.fps, (900, 500))
+            self.frames = 0
+            self.last = 0.0
+            if not self.writer.isOpened():
+                self.writer = None
+                return {"ok": False, "error": "打不开 mp4 编码器"}
+            print(f"[录像] 开始 → {self.path}", flush=True)
+            return {"ok": True, "path": str(self.path), "frames": 0}
+
+    def push(self, image) -> None:
+        """每帧调用；按 fps 抽帧写盘，不管调用多快。"""
+        if self.writer is None or image is None:
+            return
+        now = time.time()
+        if now - self.last < 1.0 / self.fps:
+            return
+        self.last = now
+        with self.lock:
+            if self.writer is None:
+                return
+            frame = image
+            if frame.shape[1] != 900 or frame.shape[0] != 500:
+                frame = cv2.resize(frame, (900, 500))
+            self.writer.write(frame)
+            self.frames += 1
+
+    def stop(self) -> dict:
+        with self.lock:
+            if self.writer is None:
+                return {"ok": True, "path": None, "frames": 0}
+            self.writer.release()
+            path, frames = str(self.path), self.frames
+            self.writer = None
+            print(f"[录像] 结束 → {path}（{frames} 帧）", flush=True)
+            return {"ok": True, "path": path, "frames": frames}
+
+    def status(self) -> dict:
+        return {"ok": True, "recording": self.active,
+                "path": str(self.path) if self.path else None, "frames": self.frames}
+
+
+RECORDER = Recorder()
 from server.web import PAGE_HTML
 
 # 阶段模型/手部/罗盘的串行锁（见 _handle_binary 里的说明）
@@ -133,6 +205,17 @@ class Handler(BaseHTTPRequestHandler):
                         "points": (last[0].get("points") or []) if last else [],
                         "cost_ms": round(HANDS.get("cost_ms", 0.0), 1),
                         "hits": HANDS.get("hits", 0)})
+            return
+        if path == "/record":                             # 装配录像开/关
+            query = urllib.parse.parse_qs(self.path.split("?", 1)[1]) \
+                if "?" in self.path else {}
+            action = (query.get("action") or ["status"])[0]
+            if action == "start":
+                self._send(RECORDER.start())
+            elif action == "stop":
+                self._send(RECORDER.stop())
+            else:
+                self._send(RECORDER.status())
             return
         if path == "/save":
             self._handle_save()
@@ -261,6 +344,8 @@ class Handler(BaseHTTPRequestHandler):
             if stage is not None:
                 hand = {"cls": stage["cls"], "conf": stage["conf"], "box": stage["box"]}
         self._remember(image_info["jpeg"], image, boxes, round(cost, 2))
+        if RECORDER.active:
+            RECORDER.push(image)
         with LAST_LOCK:
             LAST["compass"] = compass
             LAST.update(step=step, flags=flags, hand=hand)

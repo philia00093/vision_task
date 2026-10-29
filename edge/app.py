@@ -448,6 +448,7 @@ def main():
     area_ng_max = 0             # 本次会话里最长的一段连续不合格
     side_ng_max = 0             # 本次会话里最长的一段连续装反
     overall_verdict = None      # 总判定结果（点"判定"按钮后才有值）
+    recording = False           # 电脑端是否正在录像
     # ---- 接收缓冲的"一次性预充" ----
     # 启动阶段先攒够 --preroll 帧（约 0.1~0.3 秒）再开始出图，避免开局抖动/空跳；
     # 攒够之后这个判断就永久关掉，不再影响后续显示。
@@ -695,6 +696,8 @@ def main():
                         fx2, fy2 = fx1 + fw_, fy1 + fh_
                         jx1, jy1, jw_, jh_ = _lay["button_judge"]
                         jx2, jy2 = jx1 + jw_, jy1 + jh_
+                        vx_r, vy_r, vw_r, vh_r = _lay["button_record"]
+                        vx_r2, vy_r2 = vx_r + vw_r, vy_r + vh_r
                         screw_rect = (bx1, by1, bx2, by2)  # 兼容旧变量
                         for tx, ty, pressed in touch.poll():
                             if not pressed:
@@ -713,6 +716,26 @@ def main():
                                     print("[螺丝] 开始装配：统计圈数，目标 ≥ "
                                           f"{screw.min_turns:g} 圈", flush=True)
                                 continue
+                            if vx_r <= tx <= vx_r2 and vy_r <= ty <= vy_r2:
+                                recording = not recording
+                                action = "start" if recording else "stop"
+                                url = ""
+                                if tracker_parts is not None and \
+                                        tracker_parts.runner.remote is not None:
+                                    url = tracker_parts.runner.remote.url
+                                if url:
+                                    import threading as _th
+                                    def _rec(u=url, a=action):
+                                        try:
+                                            import urllib.request as _ur
+                                            _ur.urlopen(f"{u}/record?action={a}",
+                                                        timeout=3).read()
+                                        except Exception as _e:
+                                            print(f"[录像] {a} 失败：{_e}", flush=True)
+                                    _th.Thread(target=_rec, daemon=True).start()
+                                    print(f"[录像] 请求电脑{'开始' if recording else '结束'}录制",
+                                          flush=True)
+                                continue
                             if jx1 <= tx <= jx2 and jy1 <= ty <= jy2:
                                 # 总判定：所有检验连续错误不超过 10 帧，且步骤到 step3
                                 stage_num = -1
@@ -722,23 +745,26 @@ def main():
                                         stage_num = int(lab[4:])
                                 if stage_num < 0:
                                     stage_num = assembled_step
+                                # 只看**按下这一刻**的最终状态：完整性合格、罗盘正面、步骤到 step3
                                 bad = []
-                                if area_ng_max > 10:
-                                    bad.append(f"完整性曾连续不合格 {area_ng_max} 帧")
-                                if side_ng_max > 10:
-                                    bad.append(f"罗盘曾连续装反 {side_ng_max} 帧")
+                                if (area_check is None or not area_check.calibrated
+                                        or area_check.judged <= 0):
+                                    bad.append("完整性还没测到")
+                                elif not area_check.ok:
+                                    bad.append(f"完整性不合格 {area_check.ratio*100:+.1f}%")
+                                if side_result is None:
+                                    bad.append("没看到罗盘")
+                                elif side_result[0] != "front":
+                                    bad.append("罗盘装反")
                                 if stage_num < 3:
                                     bad.append(f"步骤只到 step{stage_num}")
-                                if bad and stage_num >= 0:
+                                if bad:
                                     overall_verdict = "不合格"
                                     print(f"[判定] 不合格：{'；'.join(bad)}", flush=True)
-                                elif stage_num <= 0:
-                                    overall_verdict = "未就绪"
-                                    print("[判定] 还没开始装（没有步骤信息）", flush=True)
                                 else:
                                     overall_verdict = "合格"
-                                    print(f"[判定] 合格：步骤 step{stage_num}，"
-                                          f"完整性/罗盘均无连续错误", flush=True)
+                                    print("[判定] 合格：完整性/罗盘/步骤 step3 都对",
+                                          flush=True)
                                 continue
                             if fx1 <= tx <= fx2 and fy1 <= ty <= fy2:
                                 if screw.running:
@@ -1345,6 +1371,8 @@ def main():
                                 "start_rect": lay["button_start"],
                                 "finish_rect": lay["button_finish"],
                                 "judge_rect": lay["button_judge"],
+                                "record_rect": lay["button_record"],
+                                "recording": recording,
                                 "footer": f"{fps_now:.0f} fps   net {_rtt:.0f} ms"}
                     fb_screen.show(annotate, area=lay["video"], bg=hud.BG,
                                    overlay=lambda canvas, _i=hud_info: hud.draw(
