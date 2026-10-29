@@ -102,6 +102,8 @@ class AreaChecker:
         self.area = 0.0
         self.ratio = 0.0
         self.ok = True
+        self.pending = 0              # 连续几次和新结论一致（迟滞用）
+        self.confirm = 10             # 结论要连续这么多帧才翻（噪声不会再让灯闪）
         self.judged = 0
         self.failed = 0
         self._calib_buf: list[float] = []
@@ -166,7 +168,16 @@ class AreaChecker:
             self.calibrate(area)
             return self.area, 0.0, True
         self.ratio = (self.area - self.ref) / self.ref if self.ref else 0.0
-        self.ok = abs(self.ratio) <= self.tol
+        raw_ok = abs(self.ratio) <= self.tol
+        # 迟滞：单帧噪声（实测两种读数差 7%）不再让合格/不合格来回翻，
+        # 要连续 confirm 帧都持相反结论才真正切换
+        if raw_ok == self.ok:
+            self.pending = 0
+        else:
+            self.pending += 1
+            if self.pending >= self.confirm:
+                self.ok = raw_ok
+                self.pending = 0
         self.judged += 1
         if not self.ok:
             self.failed += 1

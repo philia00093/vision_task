@@ -83,7 +83,12 @@ class ZoneTracker:
                  lock_frames=DEFAULT_ZONE_LOCK_FRAMES,
                  cover_margin=DEFAULT_COVER_MARGIN, cover_delta=DEFAULT_COVER_DELTA,
                  cover_window=DEFAULT_COVER_WINDOW):
-        self.hand_cover = float(hand_cover)           # 手占物料区多少算"正在取料"
+        self.hand_cover = float(hand_cover)           # 手占区域多少才算"手在那儿"
+        self.state_hold = 5                           # 连续这么多帧才切换状态（防抖）
+        self.release_frames = 25                      # 手离开多久回落到"装配中"（约 1 秒）
+        self._state = None
+        self._state_votes = 0
+        self._no_hand = 0
         self.occlude_ratio = float(occlude_ratio)
         self.lock_frames = max(int(lock_frames), 1)
         self.cover_margin = float(cover_margin)
@@ -286,13 +291,52 @@ class ZoneTracker:
             "装配中" if zone["name"] == "装配区" else f"{zone['name']}被遮挡")
 
     def machine_state(self) -> str:
-        """工位状态：只看物料区，按"手在物料区占了多少"判。
+        """工位状态：**看手在哪块区域**，不是只看物料区。
 
-        > `hand_cover`（默认 50%）→ 正在取料；否则装配中。
-        用比例而不是布尔遮挡，是为了"手刚伸进来一点点"时不误报取料。
+        旧逻辑只看物料区被手遮了多少：手到装配区去装零件时，物料区没手 →
+        永远显示"装配中"；手一离开物料区又立刻跳回来，来回抖。
+
+        新逻辑：
+            手在装配区（占比 >= hand_cover）      → 装配中
+            否则手在物料区（占比 >= hand_cover）  → 取料中
+            两块都没手（操作间隙）                → 保持上一次状态，不来回跳
+        手占比优先用 MediaPipe 关键点算的 kp_ratio（更准），没有关键点时退回
+        像素遮挡比例 hand_ratio。连续 state_hold 帧结论一致才真正切换。
         """
+        def cover_of(zone) -> float:
+            if zone is None or zone.get("box") is None:
+                return 0.0
+            kp = zone.get("kp_ratio")
+            pixel = float(zone.get("hand_ratio", 0.0) or 0.0)
+            return float(kp) if kp is not None else pixel
+
         material = next((z for z in self.zones if z["name"] == "物料区"), None)
         if material is None or material["box"] is None:
             return "等待区域锁定"
-        ratio = float(material.get("hand_ratio", 0.0))
-        return "取料中" if ratio >= self.hand_cover else "装配中"
+        assembly = next((z for z in self.zones if z["name"] == "装配区"), None)
+        mat = cover_of(material)
+        asm = cover_of(assembly)
+
+        if asm >= self.hand_cover and asm >= mat:
+            cand = "装配中"
+            self._no_hand = 0
+        elif mat >= self.hand_cover:
+            cand = "取料中"
+            self._no_hand = 0
+        else:
+            # 两块都没手：先保持上次状态（换手间隙不闪），
+            # 超过 release_frames 帧（约 1 秒）就回落到"装配中"
+            self._no_hand += 1
+            if self._state == "取料中" and self._no_hand >= self.release_frames:
+                cand = "装配中"
+            else:
+                cand = self._state or "装配中"
+
+        if cand == self._state:
+            self._state_votes = 0
+        else:
+            self._state_votes += 1
+            if self._state is None or self._state_votes >= self.state_hold:
+                self._state = cand
+                self._state_votes = 0
+        return self._state or "装配中"

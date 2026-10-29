@@ -637,6 +637,10 @@ def main():
                         hands = [{"box": model_hand, "conf": 1.0, "track_id": -1,
                                   "trail": [], "predicted": False, "from": "mediapipe"}]
                     # 有 21 关键点时，用关键点外接框算区域占比（比肤色框准，且不画框）
+                    # 关键点覆盖率每帧先清掉：手离开时必须能回到 0，
+                    # 否则状态会停在"取料中"不动（之前就是这个 bug）
+                    for zone in tracker_zones.zones:
+                        zone["kp_ratio"] = None
                     if hands_kp:
                         hands = []
                         for pts in hands_kp:
@@ -657,7 +661,7 @@ def main():
                                 area = max(1e-6, (hx2 - hx1) * (hy2 - hy1))
                                 if ix2 > ix1 and iy2 > iy1:
                                     best = max(best, (ix2 - ix1) * (iy2 - iy1) / area)
-                            zone["hand_ratio"] = best
+                            zone["kp_ratio"] = best
                     # ---- 罗盘正反：有 compass 检测就判一次（相对亮度比，抗光照）----
                 if screw is not None:
                     target = next((d for d in detections
@@ -799,6 +803,17 @@ def main():
                         bx1, by1, bx2, by2 = target["box"]
                         box_crop = ((bx1 - ox) / last_scale, (by1 - oy) / last_scale,
                                     (bx2 - ox) / last_scale, (by2 - oy) / last_scale)
+                        # 搜索窗尺寸**锁死**在第一次量到的那一帧：检测框大小每帧抖几像素，
+                        # 会让 find_part 落在不同的轮廓上（实测面积在 17800/19200 两档之间跳）
+                        if getattr(area_check, "size", None) is None:
+                            area_check.size = (box_crop[2] - box_crop[0],
+                                               box_crop[3] - box_crop[1])
+                        else:
+                            bw_, bh_ = area_check.size
+                            ccx = (box_crop[0] + box_crop[2]) * 0.5
+                            ccy = (box_crop[1] + box_crop[3]) * 0.5
+                            box_crop = (ccx - bw_ / 2, ccy - bh_ / 2,
+                                        ccx + bw_ / 2, ccy + bh_ / 2)
                         # 检测框只当"搜索窗"，边框和面积都由偏导找出来的零件轮廓决定
                         # （实测框抖 ±5px，轮廓面积只变 0.46%；直接拿框裁会变 7%）
                         part = find_part(last_source, box_crop, search=args.part_search)
