@@ -53,7 +53,7 @@ class RodDot:
                  jump_deg: float = 120.0, fit_points: int = 40,
                  gate_px: float = 80.0, max_speed_rev: float = 4.0,
                  direction: str = "cw", deadband_deg: float = 2.0,
-                 smooth: float = 0.35):
+                 smooth: float = 0.35, log_path: str = ""):
         self.min_radius = float(min_radius)
         self.max_radius = float(max_radius)
         self.jump_rad = math.radians(abs(float(jump_deg)))
@@ -61,9 +61,14 @@ class RodDot:
         self.dir_sign = -1 if str(direction).lower().startswith("cc") else 1
         self.deadband = math.radians(abs(float(deadband_deg)))
         self.smooth = min(1.0, max(0.05, float(smooth)))      # 红点坐标平滑，压住抖
+        self.log_path = str(log_path or "")
+        self._log_file = None
         self.max_speed = abs(float(max_speed_rev)) * 2.0 * math.pi   # rad/s 上限
         self.gate_px = float(gate_px)
         self.points: deque = deque(maxlen=max(8, int(fit_points)))
+        # 整段轨迹（本次会话）：轴心一旦拟合得更准，就用新轴心重算总量，
+        # 前面用错轴心累计的那一段会自动纠正过来
+        self.track = deque(maxlen=6000)
         self.seed = None                # 外部给的轴心初值（铜盘框心，比 ROI 中心准）
         self.dot = None                 # 上一帧红点（全画面坐标）
         self.center = None              # 旋转轴心（全画面坐标）
@@ -77,12 +82,19 @@ class RodDot:
         self.hits = 0
         self.skipped = 0                # 因跳变被丢掉的帧数
         self._center_tick = 0
+        self._center_src = ""           # seed / fit / roi：轴心来自哪
+        self.last_center = None          # 上一帧的轴心（换轴心时这一帧不累加）
 
     # ------------------------------------------------------------ 内部
     def reset(self) -> None:
         self.points.clear()
+        self.track.clear()
         self.dot = None
         self.center = None
+        self._center_src = ""        # 轴心来源也要清，否则会停在"fit"分支不再兜底
+        self.last_center = None
+        self.total_rad = 0.0
+        self.loose_rad = 0.0
         self.last_angle = None
         self.last_time = None
         self.speed = 0.0
@@ -93,25 +105,35 @@ class RodDot:
         self.hits = 0
 
     def _fit_center(self, fallback):
-        """用最近的点做 Kasa 圆拟合，点数不够/拟合离谱就退回 fallback。"""
+        """用最近的点做 Kasa 圆拟合；点没转过一定角度/拟合离谱就返回 None。
+
+        静止时所有点几乎重合，拟合出来的圆心是纯噪声（实测会在两个位置之间跳，
+        角度跟着跳 40°）。所以要求：点相对质心的张角至少 60°、半径 20~120px。
+        """
         if len(self.points) < 12:
-            return fallback
+            return None
         pts = np.array(self.points, dtype=np.float64)
+        centre = pts.mean(axis=0)
+        angles = np.arctan2(pts[:, 1] - centre[1], pts[:, 0] - centre[0])
+        spread = float(angles.max() - angles.min())
+        while spread > 2 * math.pi:
+            spread -= 2 * math.pi
+        if spread < math.radians(60):
+            return None
         x, y = pts[:, 0], pts[:, 1]
         A = np.column_stack([2.0 * x, 2.0 * y, np.ones(len(x))])
         b = x * x + y * y
         try:
             sol, *_ = np.linalg.lstsq(A, b, rcond=None)
         except Exception:
-            return fallback
+            return None
         cx, cy, c = float(sol[0]), float(sol[1]), float(sol[2])
         r2 = c + cx * cx + cy * cy
         if r2 <= 1.0:
-            return fallback
+            return None
         radius = math.sqrt(r2)
-        # 偏心距离不可能比杆子半径还大：8~160 px 之外当拟合失败
-        if not (8.0 <= radius <= 160.0):
-            return fallback
+        if not (20.0 <= radius <= 120.0):
+            return None
         return (cx, cy)
 
     @staticmethod
@@ -175,12 +197,21 @@ class RodDot:
             a = self.smooth
             self.dot = (self.dot[0] * (1 - a) + raw_dot[0] * a,
                         self.dot[1] * (1 - a) + raw_dot[1] * a)
+        self.track.append(raw_dot)          # 原始点（不受平滑影响，重算更准）
         self.points.append(self.dot)
         self.hits += 1
         self.lost = 0
 
         if seed_center is not None:
-            self.seed = (float(seed_center[0]), float(seed_center[1]))
+            # 种子（铜盘框心）只在拿到时更新，检测框时有时无也不能把轴心清空，
+            # 否则轴心会在"铜盘中心"和"ROI 中心"之间来回跳，角度跟着乱跳。
+            # 再加一阶平滑：检测框本身抖 ±3px，直接拿来当轴心会让角度抖 ±3°。
+            fresh = (float(seed_center[0]), float(seed_center[1]))
+            if self.seed is None:
+                self.seed = fresh
+            else:
+                self.seed = (self.seed[0] * 0.85 + fresh[0] * 0.15,
+                             self.seed[1] * 0.85 + fresh[1] * 0.15)
         fallback = self.seed or (ox + crop.shape[1] / 2.0, oy + crop.shape[0] / 2.0)
         # 轴心每 10 帧才重算一次：每帧重算会跟着检测框抖 ±2px，
         # 半径 60px 时就是 ±2° 的噪声，长期累计会把圈数带偏。
@@ -193,10 +224,20 @@ class RodDot:
                         (fitted[1] - self.seed[1]) ** 2) ** 0.5 > 60:
                     fitted = None
             if fitted is not None:
-                self.center = fitted
-            elif self.center is None:
+                self.center = fitted          # 转开以后用拟合圆心（真实转轴）
+                self._center_src = "fit"
+            elif self._center_src != "fit" or self.center is None:
+                # 还没有可信拟合：种子（铜盘框心）一来就换上，
+                # 别停在第一次拿到的 ROI 中心上不动
                 self.center = fallback
-        cx, cy = self.center
+                self._center_src = "seed" if self.seed is not None else "roi"
+        cx, cy = self.center or fallback
+        # 轴心换了位置（ROI 中心 → 铜盘框心，或拟合圆心更新）：这一帧不累加，
+        # 否则换轴心那一下会被当成转了几十度。
+        if self.last_center is not None:
+            if ((cx - self.last_center[0]) ** 2 + (cy - self.last_center[1]) ** 2) ** 0.5 > 6:
+                self.last_angle = None
+        self.last_center = (cx, cy)
         angle = math.atan2(self.dot[1] - cy, self.dot[0] - cx)
         now = time.time()
         dt = None if self.last_time is None else max(1e-3, now - self.last_time)
@@ -219,11 +260,48 @@ class RodDot:
         self.last_angle = angle
         self.last_time = now
         self.angle_deg = math.degrees(angle)
+        self._recompute()                   # 用最新轴心把整段重算一遍
+        self._write_log(now, raw_dot, radius)
         return {"ok": True, "dot": self.dot, "center": self.center,
                 "angle_deg": math.degrees(angle),
                 "total_deg": math.degrees(self.total_rad),
                 "turns": math.degrees(self.total_rad) / 360.0,
                 "radius": radius, "lost": 0}
+
+    def _recompute(self) -> None:
+        """用当前轴心把整段轨迹的"拧紧"角度重算一遍。
+
+        轴心是会变的：一开始只有 ROI 中心/铜盘框心可用，转过半圈后拟合出真正的圆心。
+        如果只是"从换轴心那一刻起用新轴心"，前面用错轴心累计的量就永远错了；
+        这里干脆每次都用最新轴心，把本次会话的所有点重算一遍（几千点，向量化，几十微秒）。
+        """
+        if len(self.track) < 3 or self.center is None:
+            return
+        pts = np.asarray(self.track, dtype=np.float64)
+        cx, cy = self.center
+        ang = np.arctan2(pts[:, 1] - cy, pts[:, 0] - cx)
+        d = np.diff(ang)
+        d = (d + math.pi) % (2.0 * math.pi) - math.pi     # 最短角差 (-π, π]
+        signed = d * self.dir_sign                          # 拧紧方向为正
+        signed[np.abs(signed) < self.deadband] = 0.0        # 死区：抖动不算
+        self.total_rad = float(signed[signed > 0].sum())    # 只累计拧紧方向
+        self.loose_rad = float(-signed[signed < 0].sum())   # 反方向单独记，不扣圈数
+
+    def _write_log(self, now: float, raw_dot, radius: float) -> None:
+        """把每帧的原始点/平滑点/轴心写进 jsonl，事后用来拟合真实圆心。"""
+        if not self.log_path:
+            return
+        try:
+            if self._log_file is None:
+                self._log_file = open(self.log_path, "a", buffering=1, encoding="utf-8")
+            cx, cy = self.center
+            self._log_file.write(
+                "{\"t\": %.3f, \"raw\": [%.1f, %.1f], \"sm\": [%.1f, %.1f], "
+                "\"c\": [%.1f, %.1f], \"r\": %.1f, \"ang\": %.1f, \"tot\": %.1f}\n"
+                % (now, raw_dot[0], raw_dot[1], self.dot[0], self.dot[1],
+                   cx, cy, radius, self.angle_deg, math.degrees(self.total_rad)))
+        except Exception:
+            self.log_path = ""
 
     @property
     def total_deg(self) -> float:

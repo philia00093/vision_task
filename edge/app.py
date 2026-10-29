@@ -391,7 +391,7 @@ def main():
         "blue":  ((95, 110, 90), (130, 255, 255)),
     }
     marker_hsv = MARKER_HSV.get(args.marker) if args.marker != "off" else None
-    rod_dot = (RodDot(direction=args.rod_dir)
+    rod_dot = (RodDot(direction=args.rod_dir, log_path=args.rod_log or "")
                if args.screw_mode == "dot" else None)   # 红点偏心计圈
     rod_dot_ts = 0.0
     rod_dot_last = None
