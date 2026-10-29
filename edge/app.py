@@ -1124,39 +1124,83 @@ def main():
                 annotate = view
 
                 if detect:
-                    # ---- 底部信息条：工位 / 步骤 / 罗盘 / 完整性 / 圈数，一字排开 ----
+                    # ================= 科技风 HUD =================
                     vh, vw = view.shape[:2]
-                    bar_h = 84
-                    y0 = vh - bar_h
-                    cv2.rectangle(view, (0, y0), (vw, vh), (20, 24, 30), -1)
-                    cv2.line(view, (0, y0), (vw, y0), (0, 176, 255), 2, cv2.LINE_AA)
-                    chips = [(tracker_zones.machine_state(), (0, 200, 255))]
+                    CYAN = (255, 229, 0)        # BGR：亮青
+                    DIM = (150, 160, 172)
+                    PANEL = (26, 32, 40)
+
+                    def _bracket(x1_, y1_, x2_, y2_, color=CYAN, size=14, thick=2):
+                        """四角括号：比整圈描边更像仪表。"""
+                        for (qx, qy, dx, dy) in ((x1_, y1_, 1, 1), (x2_, y1_, -1, 1),
+                                                 (x1_, y2_, 1, -1), (x2_, y2_, -1, -1)):
+                            cv2.line(view, (qx, qy), (qx + dx * size, qy), color, thick, cv2.LINE_AA)
+                            cv2.line(view, (qx, qy), (qx, qy + dy * size), color, thick, cv2.LINE_AA)
+
+                    # ---------- 右侧状态面板 ----------
+                    rows = [("工位", tracker_zones.machine_state(), (0, 200, 255))]
                     if stage_result is not None and stage_result.get("label") != "unknown":
-                        chips.append((f"步骤 {stage_result['label']}", (0, 220, 0)))
-                    elif assembled_step > 0:
-                        chips.append((f"第 {assembled_step} 步", (0, 220, 0)))
+                        rows.append(("步骤", stage_result["label"], (0, 220, 0)))
                     if side_result is not None:
                         side_label, _r = side_result
-                        chips.append((("罗盘 正面", (0, 220, 0)) if side_label == "front"
-                                      else ("罗盘 装反", (0, 0, 255))))
+                        rows.append(("罗盘", "正面" if side_label == "front" else "装反",
+                                     (0, 220, 0) if side_label == "front" else (0, 0, 255)))
                     if (area_check is not None and area_check.judged > 0 and area_visible):
-                        chips.append((("完整性 合格", (0, 220, 0)) if area_check.ok
-                                      else ("完整性 不合格", (0, 0, 255))))
-                    chip_x = 24
-                    for text, color in chips:
-                        draw_text_box(view, text, chip_x, y0 + 25, color,
-                                      font=label_font, bg=(38, 44, 54))
-                        chip_x += _measure_label(text, label_font)[0] + 14
-                        if chip_x > vw - 400:
-                            break
+                        rows.append(("完整性", "合格" if area_check.ok else "不合格",
+                                     (0, 220, 0) if area_check.ok else (0, 0, 255)))
+                    if screw is not None and screw.state != "idle":
+                        rows.append(("圈数", f"{screw.turns:.2f}/{screw.min_turns:g}",
+                                     (0, 220, 255)))
+                    px2 = vw - 20
+                    px1 = px2 - 250
+                    py1 = 60
+                    row_h = 46
+                    py2 = py1 + 46 + row_h * len(rows)
+                    cv2.rectangle(view, (px1, py1), (px2, py2), PANEL, -1)
+                    _bracket(px1, py1, px2, py2)
+                    cv2.putText(view, "STATUS", (px1 + 14, py1 + 28),
+                                cv2.FONT_HERSHEY_SIMPLEX, 0.45, DIM, 1, cv2.LINE_AA)
+                    ry = py1 + 40
+                    for name, value, color in rows:
+                        draw_text_box(view, name, px1 + 12, ry, DIM,
+                                      font=label_font, bg=PANEL)
+                        draw_text_box(view, value, px2 - 12, ry, color,
+                                      font=label_font, right=True, bg=PANEL)
+                        ry += row_h
 
-                    # ---- 底部条右侧：开始装配支撑杆 按钮（触摸屏点它开始计转）----
+                    # ---------- 底部：进行步骤 ----------
+                    bar_h = 96
+                    y0 = vh - bar_h
+                    cv2.rectangle(view, (0, y0), (vw, vh), (18, 23, 30), -1)
+                    cv2.line(view, (0, y0), (vw, y0), CYAN, 2, cv2.LINE_AA)
+                    draw_text_box(view, "进行步骤", 26, y0 + 6, DIM,
+                                  font=label_font, bg=(18, 23, 30))
+                    if stage_result is not None and stage_result.get("label") != "unknown":
+                        step_text = stage_result["label"]
+                    elif assembled_step > 0:
+                        step_text = f"第 {assembled_step} 步"
+                    else:
+                        step_text = "待识别"
+                    draw_text_box(view, step_text, 26, y0 + 36, (0, 220, 0),
+                                  font=verdict_font or label_font, bg=(18, 23, 30))
+                    done = assembled_step
+                    for index in range(4):
+                        cx_ = 330 + index * 44
+                        cy_ = y0 + 62
+                        if index < done:
+                            cv2.circle(view, (cx_, cy_), 9, (0, 220, 0), -1, cv2.LINE_AA)
+                        elif index == done:
+                            cv2.circle(view, (cx_, cy_), 9, CYAN, 2, cv2.LINE_AA)
+                            cv2.circle(view, (cx_, cy_), 4, CYAN, -1, cv2.LINE_AA)
+                        else:
+                            cv2.circle(view, (cx_, cy_), 9, (70, 78, 90), 2, cv2.LINE_AA)
+                        cv2.putText(view, str(index), (cx_ - 4, cy_ - 14),
+                                    cv2.FONT_HERSHEY_SIMPLEX, 0.4, DIM, 1, cv2.LINE_AA)
+
+                    # ---------- 底部右侧：开始装配支撑杆 按钮 ----------
                     if screw is not None:
-                        vh, vw = view.shape[:2]
-                        bar_h = 84
-                        y0 = vh - bar_h
-                        btn_w, btn_h = 360, 62
-                        bx2, by2 = vw - 24, vh - 11
+                        btn_w, btn_h = 340, 58
+                        bx2, by2 = vw - 24, vh - 19
                         bx1, by1 = bx2 - btn_w, by2 - btn_h
                         color = {"idle": (200, 120, 0), "running": (0, 150, 200),
                                  "ok": (0, 160, 0), "ng": (0, 0, 200)}.get(
@@ -1177,7 +1221,7 @@ def main():
                             btn_text = f"完成 {screw.turns:.2f} 圈 合格"
                         else:
                             btn_text = f"不合格 {screw.turns:.2f} 圈"
-                        draw_text_box(view, btn_text, bx1 + 20, by1 + 14,
+                        draw_text_box(view, btn_text, bx1 + 20, by1 + 12,
                                       (255, 255, 255), font=label_font)
                         if screw.state == "running":
                             ratio = min(1.0, max(0.0, screw.turns / max(screw.min_turns, 1e-6)))
@@ -1190,7 +1234,7 @@ def main():
                                               (pb_x1 + int((pb_x2 - pb_x1) * ratio), pb_y2),
                                               (90, 220, 120), -1)
 
-                # ---- 数据采集：数字键或按钮点击 ----
+                # ---- 数据采集：数字键或按钮点击 ----                # ---- 数据采集：数字键或按钮点击 ----
                 # 默认存**干净帧**（没有区域框/零件框/状态栏/按钮），这样误识别的框不会被
                 # 烧进训练图；要看带识别的版本就加 --capture-overlay。
                 if capture_enabled:
