@@ -51,10 +51,16 @@ class RodDot:
 
     def __init__(self, min_radius: float = 3.0, max_radius: float = 40.0,
                  jump_deg: float = 120.0, fit_points: int = 40,
-                 gate_px: float = 80.0, max_speed_rev: float = 4.0):
+                 gate_px: float = 80.0, max_speed_rev: float = 4.0,
+                 direction: str = "cw", deadband_deg: float = 2.0,
+                 smooth: float = 0.35):
         self.min_radius = float(min_radius)
         self.max_radius = float(max_radius)
         self.jump_rad = math.radians(abs(float(jump_deg)))
+        # 拧紧方向：cw = 画面里顺时针（图像坐标 y 向下，顺时针 = 角度增大）
+        self.dir_sign = -1 if str(direction).lower().startswith("cc") else 1
+        self.deadband = math.radians(abs(float(deadband_deg)))
+        self.smooth = min(1.0, max(0.05, float(smooth)))      # 红点坐标平滑，压住抖
         self.max_speed = abs(float(max_speed_rev)) * 2.0 * math.pi   # rad/s 上限
         self.gate_px = float(gate_px)
         self.points: deque = deque(maxlen=max(8, int(fit_points)))
@@ -65,7 +71,8 @@ class RodDot:
         self.last_time = None
         self.speed = 0.0                # 最近一次的角度速度（deg/s），调试用
         self.angle_deg = 0.0            # 当前角（相对轴心）
-        self.total_rad = 0.0            # 解缠后的累计角（有符号）
+        self.total_rad = 0.0            # 拧紧方向的累计角（只增不减）
+        self.loose_rad = 0.0            # 反方向（拧松）累计，只写日志用
         self.lost = 0                   # 连续找不到的帧数
         self.hits = 0
         self.skipped = 0                # 因跳变被丢掉的帧数
@@ -80,6 +87,7 @@ class RodDot:
         self.last_time = None
         self.speed = 0.0
         self.total_rad = 0.0
+        self.loose_rad = 0.0
         self._center_tick = 0
         self.lost = 0
         self.hits = 0
@@ -160,7 +168,13 @@ class RodDot:
                 chosen = best[1]
 
         radius, bx, by = chosen
-        self.dot = (bx + ox, by + oy)
+        raw_dot = (bx + ox, by + oy)
+        if self.dot is None:
+            self.dot = raw_dot
+        else:                                                  # 一阶平滑，压检测抖动
+            a = self.smooth
+            self.dot = (self.dot[0] * (1 - a) + raw_dot[0] * a,
+                        self.dot[1] * (1 - a) + raw_dot[1] * a)
         self.points.append(self.dot)
         self.hits += 1
         self.lost = 0
@@ -186,31 +200,29 @@ class RodDot:
         angle = math.atan2(self.dot[1] - cy, self.dot[0] - cx)
         now = time.time()
         dt = None if self.last_time is None else max(1e-3, now - self.last_time)
-        if self.last_angle is not None and dt is not None:
+        if self.last_angle is not None:
             delta = angle - self.last_angle
+            # 取最短角差 (-π, π]：跳变超过半圈时自然变成反方向，
+            # 也就落进"视为拧松、不累加"的规则里，不再做额外的纠错
             while delta > math.pi:
                 delta -= 2.0 * math.pi
             while delta < -math.pi:
                 delta += 2.0 * math.pi
-            # 丢过帧/转得快时，真实转角可能超过 180°，被"解缠"到反方向去了。
-            # 用上一段角速度外推一个期望值，在 ±2π 的等价角里挑最接近的那个。
-            if abs(delta) > math.radians(100) and abs(self.speed) > 30 and dt > 0.05:
-                expected = math.radians(self.speed) * dt
-                delta += round((expected - delta) / (2.0 * math.pi)) * 2.0 * math.pi
-            # 门限跟着帧间隔走：转得再快，只要不超过 max_speed 就认
-            limit = min(self.jump_rad, self.max_speed * dt)
-            if abs(delta) <= max(limit, math.radians(8.0)):
-                self.total_rad += delta
-                self.speed = math.degrees(delta) / dt
-            else:
-                self.skipped += 1
+            step = delta * self.dir_sign          # 拧紧方向为正
+            if abs(delta) >= self.deadband:       # 小于死区当噪声，不动
+                if step > 0:
+                    self.total_rad += step
+                    self.speed = math.degrees(step) / dt if dt else 0.0
+                else:
+                    self.loose_rad += -step       # 反方向：记下来，但不减圈数
+                    self.speed = 0.0
         self.last_angle = angle
         self.last_time = now
         self.angle_deg = math.degrees(angle)
         return {"ok": True, "dot": self.dot, "center": self.center,
                 "angle_deg": math.degrees(angle),
                 "total_deg": math.degrees(self.total_rad),
-                "turns": abs(math.degrees(self.total_rad)) / 360.0,
+                "turns": math.degrees(self.total_rad) / 360.0,
                 "radius": radius, "lost": 0}
 
     @property
@@ -219,10 +231,9 @@ class RodDot:
 
     @property
     def turns(self) -> float:
-        return abs(math.degrees(self.total_rad)) / 360.0
+        return math.degrees(self.total_rad) / 360.0
 
     def describe(self) -> str:
-        return (f"红点 {self.hits} 帧 | 累计 {math.degrees(self.total_rad):+.0f}° "
-                f"= {self.turns:.2f} 圈 | 当前角 {self.angle_deg:+.0f}°"
-                f" | 丢失 {self.lost} | 跳变丢弃 {self.skipped}"
-                f" | 角速度 {self.speed:+.0f}°/s")
+        return (f"红点 {self.hits} 帧 | 拧紧 {math.degrees(self.total_rad):.0f}° "
+                f"= {self.turns:.2f} 圈 | 拧松 {math.degrees(self.loose_rad):.0f}°"
+                f" | 当前角 {self.angle_deg:+.0f}° | 丢失 {self.lost}")
