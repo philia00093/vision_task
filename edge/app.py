@@ -296,9 +296,6 @@ def main():
         touch = None                 # 触摸屏（屏幕右下角的按钮用）
         screw = None                 # 支撑杆拧紧计转
         screw_rect = None            # 按钮在 view 坐标里的位置
-        calib_rect = None            # "标定圆心"按钮
-        calib_pts = []               # 已记录的红点位置（最多 3 个）
-        calib_msg = ""               # 标定提示
         area_check = None            # 零件面积检查（缺陷识别 1）
         side_result = None           # 罗盘正反（缺陷识别 2）
         if args.no_stage:
@@ -394,9 +391,11 @@ def main():
         "blue":  ((95, 110, 90), (130, 255, 255)),
     }
     marker_hsv = MARKER_HSV.get(args.marker) if args.marker != "off" else None
+    # 红点计圈的圆心是**固定值**（现场标定：红点绕 (356,346) 转），不再自动求
+    rod_xy = tuple(args.rod_xy) if args.rod_xy else (356, 346)
     rod_dot = (RodDot(direction=args.rod_dir, log_path=args.rod_log or "",
-                          center_file=args.rod_center or "")
-               if args.screw_mode == "dot" else None)   # 红点偏心计圈
+                      center_xy=rod_xy)
+               if args.screw_mode == "dot" else None)
     rod_dot_ts = 0.0
     rod_dot_last = None
     screw = ScrewTurns(min_turns=args.screw_min_turns, target_max=args.screw_max_turns,
@@ -668,10 +667,6 @@ def main():
                         bx2, by2 = vw - 30, vh - 30
                         bx1, by1 = bx2 - btn_w, by2 - btn_h
                         screw_rect = (bx1, by1, bx2, by2)
-                        cb_w = 260
-                        cb_x2, cb_y2 = bx1 - 20, by2
-                        cb_x1, cb_y1 = cb_x2 - cb_w, by2 - btn_h
-                        calib_rect = (cb_x1, cb_y1, cb_x2, cb_y2)
                         if fb_screen is not None:
                             sc = min(fb_screen.width / vw, fb_screen.height / vh)
                             ox = (fb_screen.width - int(round(vw * sc))) // 2
@@ -682,38 +677,6 @@ def main():
                             if not pressed:
                                 continue
                             vx, vy = (tx - ox) / sc, (ty - oy) / sc
-                            if cb_x1 <= vx <= cb_x2 and cb_y1 <= vy <= cb_y2:
-                                # 标定圆心：把红点转到 3 个不同位置各按一次
-                                if rod_dot is None or rod_dot.dot is None:
-                                    calib_msg = "没找到红点"
-                                else:
-                                    calib_pts.append(tuple(rod_dot.dot))
-                                    if len(calib_pts) >= 3:
-                                        import math as _math
-                                        from edge.rod_dot import circumcenter
-                                        pts3 = [tuple(calib_pts[i]) for i in range(3)]
-                                        # 偏心半径本来就小（实测 10px 左右），所以不能按"点间距"
-                                        # 判断好坏；改用三点围成的面积：面积太小=共线，才拒绝
-                                        area2 = abs((pts3[1][0] - pts3[0][0]) * (pts3[2][1] - pts3[0][1]) -
-                                                    (pts3[2][0] - pts3[0][0]) * (pts3[1][1] - pts3[0][1]))
-                                        center = circumcenter(*pts3)
-                                        radius = (_math.dist(center, pts3[0])
-                                                  if center is not None else 0.0)
-                                        if center is None or area2 < 12 or not (3 <= radius <= 150):
-                                            calib_msg = "三点太挤/共线，重标"
-                                            print(f"[红点] 标定被拒绝：点 {pts3} 面积 {area2:.0f} "
-                                                  f"半径 {radius:.1f}px", flush=True)
-                                        else:
-                                            rod_dot.set_center(*center)
-                                            calib_msg = (f"圆心 ({center[0]:.0f},"
-                                                         f"{center[1]:.0f}) R{radius:.0f}")
-                                            print(f"[红点] 三点标定圆心 "
-                                                  f"({center[0]:.0f},{center[1]:.0f}) "
-                                                  f"R={radius:.0f}px 点 {pts3}", flush=True)
-                                        calib_pts.clear()   # 下次按重新来 3 点
-                                    else:
-                                        calib_msg = f"标定中 {len(calib_pts)}/3"
-                                continue
                             if bx1 <= vx <= bx2 and by1 <= vy <= by2:
                                 if screw.running:
                                     # 第二次按：装配完成，立刻结算
@@ -1022,9 +985,7 @@ def main():
                     if now_dot - rod_dot_ts >= 1.0 / max(1.0, args.rod_fps):
                         rod_dot_ts = now_dot
                         rod_roi = tuple(args.rod_roi) if args.rod_roi else None
-                        # 轴心初值用装配区里 base（那个铜盘）的框心，比 ROI 中心准得多
-                        seed = screw.pivot if screw is not None else None
-                        res = rod_dot.update(view, rod_roi, seed_center=seed)
+                        res = rod_dot.update(view, rod_roi)
                         rod_dot_last = res
                         screw._accum = rod_dot.total_deg
                         screw.turns = rod_dot.turns
@@ -1089,22 +1050,6 @@ def main():
                                       dx_ + 10, dy_ - 30,
                                       (0, 220, 0) if rod_dot.turns >= screw.min_turns
                                       else (0, 200, 255), font=label_font)
-
-                    # ---- 标定圆心按钮（在开始按钮左边）----
-                    if calib_rect is not None:
-                        cx1, cy1, cx2, cy2 = (int(v) for v in calib_rect)
-                        c_color = (60, 66, 78) if len(calib_pts) < 3 else (0, 140, 90)
-                        cv2.rectangle(view, (cx1, cy1), (cx2, cy2), c_color, -1)
-                        cv2.rectangle(view, (cx1, cy1), (cx2, cy2), (150, 158, 168), 2)
-                        text = calib_msg or f"标定圆心 {len(calib_pts)}/3"
-                        draw_text_box(view, text, cx1 + 18, cy1 + 16, (255, 255, 255),
-                                      font=label_font)
-                        for index, point in enumerate(calib_pts[:3]):
-                            cv2.circle(view, (int(point[0]), int(point[1])), 10,
-                                       (0, 255, 0), 2, cv2.LINE_AA)
-                            cv2.putText(view, str(index + 1),
-                                        (int(point[0]) + 12, int(point[1]) - 10),
-                                        cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 0), 2)
 
                     # ---- 屏幕右下角：开始装配支撑杆 按钮（触摸屏点它开始计转）----
                     if screw is not None:
