@@ -817,13 +817,9 @@ def main():
                                     ccx + bw_ / 2, ccy + bh_ / 2)
                         # 检测框只当"搜索窗"，边框和面积都由偏导找出来的零件轮廓决定
                         # （实测框抖 ±5px，轮廓面积只变 0.46%；直接拿框裁会变 7%）
-                        part = None
-                        area_px = bright_area(last_source, box_crop)
-                        if area_px > 0:
-                            # 用固定窗口里的亮像素数当面积（比边缘轮廓稳一个量级）
-                            ccx = (box_crop[0] + box_crop[2]) * 0.5
-                            ccy = (box_crop[1] + box_crop[3]) * 0.5
-                            part = {"area": area_px, "center": (ccx, ccy)}
+                        # 偏导求边缘 → Otsu → 最大外轮廓面积（原口径）；
+                        # 搜索窗用锁死的那块（search=0 不再外扩），读数才稳
+                        part = find_part(last_source, box_crop, search=0.0)
                         area_visible = False
                         if part is not None:
                             # 只在零件摆到"标定位置 ±10%"时才判、才显示；
