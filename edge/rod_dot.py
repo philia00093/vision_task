@@ -24,7 +24,9 @@
 
 from __future__ import annotations
 
+import json
 import math
+import os
 import time
 from collections import deque
 
@@ -53,7 +55,7 @@ class RodDot:
                  jump_deg: float = 120.0, fit_points: int = 40,
                  gate_px: float = 80.0, max_speed_rev: float = 4.0,
                  direction: str = "cw", deadband_deg: float = 2.0,
-                 smooth: float = 0.35, log_path: str = ""):
+                 smooth: float = 0.35, log_path: str = "", center_file: str = ""):
         self.min_radius = float(min_radius)
         self.max_radius = float(max_radius)
         self.jump_rad = math.radians(abs(float(jump_deg)))
@@ -63,6 +65,10 @@ class RodDot:
         self.smooth = min(1.0, max(0.05, float(smooth)))      # 红点坐标平滑，压住抖
         self.log_path = str(log_path or "")
         self._log_file = None
+        self.center_file = str(center_file or "")
+        self._saved_center = None
+        self._save_ts = 0.0
+        self._load_center()
         self.max_speed = abs(float(max_speed_rev)) * 2.0 * math.pi   # rad/s 上限
         self.gate_px = float(gate_px)
         self.points: deque = deque(maxlen=max(8, int(fit_points)))
@@ -86,6 +92,45 @@ class RodDot:
         self.last_center = None          # 上一帧的轴心（换轴心时这一帧不累加）
 
     # ------------------------------------------------------------ 内部
+    def _load_center(self) -> None:
+        """开机读上次标定好的圆心（相机没挪就能直接用）。"""
+        if not self.center_file:
+            return
+        try:
+            with open(self.center_file, "r", encoding="utf-8") as handle:
+                data = json.load(handle)
+            cx, cy = float(data["x"]), float(data["y"])
+            if 0 < cx < 4000 and 0 < cy < 4000:
+                self.seed = (cx, cy)
+                self.center = (cx, cy)
+                self._center_src = "saved"
+                self._saved_center = (cx, cy)
+                print(f"[红点] 用上次标定的圆心 ({cx:.0f},{cy:.0f})", flush=True)
+        except Exception:
+            pass
+
+    def _save_center(self, center) -> None:
+        """拟合出的圆心稳定几秒就落盘，下次开机直接用。"""
+        if not self.center_file:
+            return
+        now = time.time()
+        if self._saved_center is not None:
+            if ((center[0] - self._saved_center[0]) ** 2 +
+                    (center[1] - self._saved_center[1]) ** 2) ** 0.5 < 3.0:
+                return
+        if now - self._save_ts < 2.0:
+            return
+        self._save_ts = now
+        try:
+            os.makedirs(os.path.dirname(self.center_file) or ".", exist_ok=True)
+            with open(self.center_file, "w", encoding="utf-8") as handle:
+                json.dump({"x": round(center[0], 1), "y": round(center[1], 1)}, handle)
+            self._saved_center = tuple(center)
+            print(f"[红点] 标定圆心 → ({center[0]:.0f},{center[1]:.0f}) 已存 {self.center_file}",
+                  flush=True)
+        except Exception:
+            pass
+
     def reset(self) -> None:
         self.points.clear()
         self.track.clear()
@@ -226,6 +271,7 @@ class RodDot:
             if fitted is not None:
                 self.center = fitted          # 转开以后用拟合圆心（真实转轴）
                 self._center_src = "fit"
+                self._save_center(fitted)
             elif self._center_src != "fit" or self.center is None:
                 # 还没有可信拟合：种子（铜盘框心）一来就换上，
                 # 别停在第一次拿到的 ROI 中心上不动
