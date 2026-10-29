@@ -64,10 +64,12 @@ class RodDot:
         self.last_angle = None
         self.last_time = None
         self.speed = 0.0                # 最近一次的角度速度（deg/s），调试用
+        self.angle_deg = 0.0            # 当前角（相对轴心）
         self.total_rad = 0.0            # 解缠后的累计角（有符号）
         self.lost = 0                   # 连续找不到的帧数
         self.hits = 0
         self.skipped = 0                # 因跳变被丢掉的帧数
+        self._center_tick = 0
 
     # ------------------------------------------------------------ 内部
     def reset(self) -> None:
@@ -78,6 +80,7 @@ class RodDot:
         self.last_time = None
         self.speed = 0.0
         self.total_rad = 0.0
+        self._center_tick = 0
         self.lost = 0
         self.hits = 0
 
@@ -137,6 +140,9 @@ class RodDot:
         blobs = self._blobs(red_mask(crop), self.min_radius, self.max_radius)
         if not blobs:
             self.lost += 1
+            # 丢太久（>0.6 秒）就别拿旧角度去续，接上时重新起算这一段
+            if self.last_time is not None and time.time() - self.last_time > 0.6:
+                self.last_angle = None
             return {"ok": False, "total_deg": math.degrees(self.total_rad),
                     "turns": abs(math.degrees(self.total_rad)) / 360.0,
                     "lost": self.lost}
@@ -162,12 +168,20 @@ class RodDot:
         if seed_center is not None:
             self.seed = (float(seed_center[0]), float(seed_center[1]))
         fallback = self.seed or (ox + crop.shape[1] / 2.0, oy + crop.shape[0] / 2.0)
-        fitted = self._fit_center(fallback)
-        if fitted is not None and self.seed is not None:
-            # 拟合出来的圆心离"盘心"太远，说明点还没转开/认到别的点，别跟着跑
-            if ((fitted[0] - self.seed[0]) ** 2 + (fitted[1] - self.seed[1]) ** 2) ** 0.5 > 60:
-                fitted = None
-        self.center = fitted or fallback
+        # 轴心每 10 帧才重算一次：每帧重算会跟着检测框抖 ±2px，
+        # 半径 60px 时就是 ±2° 的噪声，长期累计会把圈数带偏。
+        self._center_tick += 1
+        if self.center is None or self._center_tick % 10 == 0:
+            fitted = self._fit_center(fallback)
+            if fitted is not None and self.seed is not None:
+                # 拟合圆心离"盘心"太远，说明点还没转开/认到别的点，别跟着跑
+                if ((fitted[0] - self.seed[0]) ** 2 +
+                        (fitted[1] - self.seed[1]) ** 2) ** 0.5 > 60:
+                    fitted = None
+            if fitted is not None:
+                self.center = fitted
+            elif self.center is None:
+                self.center = fallback
         cx, cy = self.center
         angle = math.atan2(self.dot[1] - cy, self.dot[0] - cx)
         now = time.time()
@@ -178,6 +192,11 @@ class RodDot:
                 delta -= 2.0 * math.pi
             while delta < -math.pi:
                 delta += 2.0 * math.pi
+            # 丢过帧/转得快时，真实转角可能超过 180°，被"解缠"到反方向去了。
+            # 用上一段角速度外推一个期望值，在 ±2π 的等价角里挑最接近的那个。
+            if abs(delta) > math.radians(100) and abs(self.speed) > 30 and dt > 0.05:
+                expected = math.radians(self.speed) * dt
+                delta += round((expected - delta) / (2.0 * math.pi)) * 2.0 * math.pi
             # 门限跟着帧间隔走：转得再快，只要不超过 max_speed 就认
             limit = min(self.jump_rad, self.max_speed * dt)
             if abs(delta) <= max(limit, math.radians(8.0)):
@@ -187,6 +206,7 @@ class RodDot:
                 self.skipped += 1
         self.last_angle = angle
         self.last_time = now
+        self.angle_deg = math.degrees(angle)
         return {"ok": True, "dot": self.dot, "center": self.center,
                 "angle_deg": math.degrees(angle),
                 "total_deg": math.degrees(self.total_rad),
@@ -203,5 +223,6 @@ class RodDot:
 
     def describe(self) -> str:
         return (f"红点 {self.hits} 帧 | 累计 {math.degrees(self.total_rad):+.0f}° "
-                f"= {self.turns:.2f} 圈 | 丢失 {self.lost} | 跳变丢弃 {self.skipped}"
+                f"= {self.turns:.2f} 圈 | 当前角 {self.angle_deg:+.0f}°"
+                f" | 丢失 {self.lost} | 跳变丢弃 {self.skipped}"
                 f" | 角速度 {self.speed:+.0f}°/s")
