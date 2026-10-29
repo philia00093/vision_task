@@ -819,7 +819,10 @@ def main():
                         # （实测框抖 ±5px，轮廓面积只变 0.46%；直接拿框裁会变 7%）
                         # 偏导求边缘 → Otsu → 最大外轮廓面积（原口径）；
                         # 搜索窗用锁死的那块（search=0 不再外扩），读数才稳
-                        part = find_part(last_source, box_crop, search=0.0)
+                        part = find_part(last_source, box_crop, search=0.0,
+                                         thr=getattr(area_check, "edge_thr", None))
+                        if part is not None and getattr(area_check, "edge_thr", None) is None:
+                            area_check.edge_thr = part.get("thr")
                         area_visible = False
                         if part is not None:
                             # 只在零件摆到"标定位置 ±10%"时才判、才显示；

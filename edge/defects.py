@@ -228,7 +228,8 @@ def bright_area(image, box, pad: float = 0.12) -> float:
     return float(mask.sum())
 
 
-def find_part(image, box, search: float = DEFAULT_SEARCH, min_side: int = 8):
+def find_part(image, box, search: float = DEFAULT_SEARCH, min_side: int = 8,
+              thr=None):
     """用检测框当**搜索窗**，在窗内用偏导自己找出零件的轮廓和边框。
 
     为什么不用检测框直接量：YOLO 的框每帧会抖 ±3 像素，框一紧就裁掉零件边缘，
@@ -249,15 +250,21 @@ def find_part(image, box, search: float = DEFAULT_SEARCH, min_side: int = 8):
     window = image[Y1:Y2, X1:X2]
     if window.size == 0:
         return None
-    gray = cv2.cvtColor(window, cv2.COLOR_BGR2GRAY).astype(np.float32)
-    gray = cv2.GaussianBlur(gray, (5, 5), 0)
+    # 先做卷积：中值去椒盐 → 高斯压噪声 → Sobel 求偏导
+    gray = cv2.cvtColor(window, cv2.COLOR_BGR2GRAY)
+    gray = cv2.medianBlur(gray, 3)
+    gray = cv2.GaussianBlur(gray, (9, 9), 0).astype(np.float32)
     gx = cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3)
     gy = cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=3)
     mag = cv2.magnitude(gx, gy)
     mag = np.clip(mag / (np.percentile(mag, 98) + 1e-6) * 255.0, 0, 255).astype(np.uint8)
-    _, mask = cv2.threshold(mag, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+    # 阈值：第一次（标定帧）用 Otsu 定下来，之后**固定用这个阈值**，
+    # 不再每帧自适应 —— 自适应阈值会跟着光照/噪声漂，面积就跟着跳
+    if thr is None:
+        thr, _ = cv2.threshold(mag, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+        thr = float(thr)
+    _, mask = cv2.threshold(mag, thr, 255, cv2.THRESH_BINARY)
     mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((5, 5), np.uint8))
-    mask = cv2.dilate(mask, np.ones((3, 3), np.uint8), iterations=1)
     contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
     if not contours:
         return None
@@ -287,6 +294,7 @@ def find_part(image, box, search: float = DEFAULT_SEARCH, min_side: int = 8):
         "radius": float(radius),
         "circle_area": float(np.pi * radius * radius),
         "window": (X1, Y1, X2 - X1, Y2 - Y1),
+        "thr": thr,
     }
 
 
