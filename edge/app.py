@@ -19,6 +19,7 @@ from edge.camera import fourcc_str, open_camera, probe_modes
 from edge.capture import CaptureDeck, on_mouse
 from edge.constants import CAPTURE_SPECS, DEFAULT_TRAY_MIN_FILL, DEFAULT_YOLO_WEIGHTS, DEFAULT_ZONES_FILE, GREEN_MIN_FILL_RATIO, HAND_COLOR, IMAGE_SUFFIXES, PART_COLOR, TRAIL_COLOR, WINDOW, ZONE_COLORS
 from edge.defects import AreaChecker, bright_area, compass_side, find_part
+from edge.screen_rec import ScreenRecorder
 from edge.drawing import (_measure_label, draw_area_verdict, draw_detection, draw_hint_panel, draw_machine_state,
                           row_y,
                           draw_overlay, draw_stage, draw_trail, draw_zone,
@@ -447,6 +448,34 @@ def main():
     side_ng_streak = 0          # 罗盘当前连续装反帧数
     area_ng_max = 0             # 本次会话里最长的一段连续不合格
     side_ng_max = 0             # 本次会话里最长的一段连续装反
+    screen_rec = ScreenRecorder(
+        server_url=(args.server_url or ""),
+        fps=float(getattr(args, "rec_fps", 12.0) or 12.0))
+
+    # 开机就把常驻录屏进程备好（import cv2 要 3~4 秒，按键时才起会吞掉开头几秒）
+    import threading as _thr
+    _thr.Thread(target=screen_rec.prewarm, daemon=True).start()
+
+    def _rec_start():
+        """开录并等编码器就绪，跑在后台线程里，不卡主循环。"""
+        nonlocal recording
+        path = screen_rec.start()
+        if path:
+            print(f"[录像] 开始录屏幕（带框和 UI）→ {path}", flush=True)
+        else:
+            recording = False
+            print(f"[录像] 开不了：{screen_rec.error}", flush=True)
+
+    def _rec_stop():
+        """停止录屏并把文件传到电脑（跑在后台线程里，不卡主循环）。"""
+        result = screen_rec.stop()
+        if result.get("ok"):
+            mb = result.get("bytes", 0) / 1048576.0
+            print(f"[录像] 已保存 {result.get('path')}（{mb:.1f} MB）", flush=True)
+            print(f"[录像] {result.get('message') or '没上传'}", flush=True)
+        else:
+            print(f"[录像] 没录成：{result.get('message')}", flush=True)
+
     side_log_at = 0.0           # 上次打印罗盘环状得分的时间
     side_log_label = None       # 上次打印的判定（变化时立刻打）
     overall_verdict = None      # 总判定结果（点"判定"按钮后才有值）
@@ -815,28 +844,24 @@ def main():
                                 if rod_dot is not None:
                                     rod_dot.reset()
                                 force_initial_until = time.time() + 4.0
+                                if screen_rec.running:
+                                    recording = False
+                                    import threading as _th2
+                                    _th2.Thread(target=_rec_stop, daemon=True).start()
                                 print("[重置] 已回到初始状态（步骤 0、重新标定完整性、"
                                       "计圈清零）", flush=True)
                                 continue
                             if vx_r <= tx <= vx_r2 and vy_r <= ty <= vy_r2:
-                                recording = not recording
-                                action = "start" if recording else "stop"
-                                url = ""
-                                if tracker_parts is not None and \
-                                        tracker_parts.runner.remote is not None:
-                                    url = tracker_parts.runner.remote.url
-                                if url:
+                                # 录的是**屏幕本身**：画面 + 检测框 + 面板 + 按钮
+                                if recording or screen_rec.running:
+                                    recording = False
                                     import threading as _th
-                                    def _rec(u=url, a=action):
-                                        try:
-                                            import urllib.request as _ur
-                                            _ur.urlopen(f"{u}/record?action={a}",
-                                                        timeout=3).read()
-                                        except Exception as _e:
-                                            print(f"[录像] {a} 失败：{_e}", flush=True)
-                                    _th.Thread(target=_rec, daemon=True).start()
-                                    print(f"[录像] 请求电脑{'开始' if recording else '结束'}录制",
-                                          flush=True)
+                                    _th.Thread(target=_rec_stop, daemon=True).start()
+                                    print("[录像] 停止录制，正在传到电脑…", flush=True)
+                                else:
+                                    recording = True      # 先亮起来，后台等编码器就绪
+                                    import threading as _th
+                                    _th.Thread(target=_rec_start, daemon=True).start()
                                 continue
                             if jx1 <= tx <= jx2 and jy1 <= ty <= jy2:
                                 # 总判定：所有检验连续错误不超过 10 帧，且步骤到 step3
@@ -1517,6 +1542,8 @@ def main():
                 _tb.print_exc()
                 continue
     finally:
+        if screen_rec.running:                     # 退出前收尾，别留坏文件
+            _rec_stop()
         if grabber is not None:
             grabber.close()
         if cap is not None:                               # 图片源没有 VideoCapture

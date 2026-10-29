@@ -222,7 +222,8 @@ class Handler(BaseHTTPRequestHandler):
             return
         self._send({"ok": False,
                     "error": "未知路径。可用：/ 、/health 、/state 、/frame.jpg 、"
-                             "/save 、POST /detect 、POST /save"}, 404)
+                             "/save 、/record 、POST /detect 、POST /save 、POST /video"},
+                   404)
 
     def do_POST(self):                                     # noqa: N802
         path = self.path.split("?", 1)[0].rstrip("/") or "/"
@@ -231,6 +232,9 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path == "/save":                               # 保存最近一帧的干净图
             self._handle_save()
+            return
+        if path == "/video":                              # 树莓派录完的屏幕视频传上来
+            self._handle_video()
             return
         if path != "/detect":
             self._send({"ok": False, "error": "未知路径，用 /health 或 POST /detect"}, 404)
@@ -366,6 +370,40 @@ class Handler(BaseHTTPRequestHandler):
         self._send_bytes(body, "application/octet-stream")
 
     # ------------------------------------------------------------ 保存干净帧
+    def _handle_video(self) -> None:
+        """收树莓派上传的屏幕录像（POST /video?name=xxx.mp4），落到 output/videos/。"""
+        query = urllib.parse.parse_qs(self.path.split("?", 1)[1]) \
+            if "?" in self.path else {}
+        name = (query.get("name") or [""])[0]
+        name = Path(name).name                       # 只取文件名，挡掉 ../ 越界
+        if not name or not name.lower().endswith(".mp4"):
+            self._send({"ok": False, "error": "文件名必须是 .mp4"}, 400)
+            return
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+        except ValueError:
+            length = 0
+        if length <= 0:
+            self._send({"ok": False, "error": "请求体是空的"}, 400)
+            return
+        VIDEO_DIR.mkdir(parents=True, exist_ok=True)
+        target = VIDEO_DIR / name
+        written = 0
+        with open(target, "wb") as out:
+            while written < length:
+                chunk = self.rfile.read(min(1 << 20, length - written))
+                if not chunk:
+                    break
+                out.write(chunk)
+                written += len(chunk)
+        if written != length:
+            self._send({"ok": False,
+                        "error": f"只收到 {written}/{length} 字节"}, 400)
+            return
+        print(f"[视频] 收到屏幕录像 {name}（{written / 1048576:.1f} MB）→ {target}",
+              flush=True)
+        self._send({"ok": True, "path": str(target), "bytes": written})
+
     def _handle_save(self) -> None:
         """把**最近一帧原始 JPEG**（树莓派上传的，没有画框）存到 output/snapshots/。
 
