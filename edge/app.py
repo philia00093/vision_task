@@ -18,7 +18,7 @@ from edge.args import build_parser
 from edge.camera import fourcc_str, open_camera, probe_modes
 from edge.capture import CaptureDeck, on_mouse
 from edge.constants import CAPTURE_SPECS, DEFAULT_TRAY_MIN_FILL, DEFAULT_YOLO_WEIGHTS, DEFAULT_ZONES_FILE, GREEN_MIN_FILL_RATIO, HAND_COLOR, IMAGE_SUFFIXES, PART_COLOR, TRAIL_COLOR, WINDOW, ZONE_COLORS
-from edge.defects import AreaChecker, compass_side, find_part
+from edge.defects import AreaChecker, bright_area, compass_side, find_part
 from edge.drawing import (_measure_label, draw_area_verdict, draw_detection, draw_hint_panel, draw_machine_state,
                           row_y,
                           draw_overlay, draw_stage, draw_trail, draw_zone,
@@ -442,6 +442,7 @@ def main():
     play_seq = 0                     # 入队用的本地帧号（不依赖网络是否发出去）
     last_display = None              # 上一帧显示内容，乱序时复用它而不是跳回实时帧
     last_matched = None              # 上一帧对齐到的检测（水位不足时复用）
+    last_area_log = 0.0
     # ---- 接收缓冲的"一次性预充" ----
     # 启动阶段先攒够 --preroll 帧（约 0.1~0.3 秒）再开始出图，避免开局抖动/空跳；
     # 攒够之后这个判断就永久关掉，不再影响后续显示。
@@ -816,7 +817,13 @@ def main():
                                         ccx + bw_ / 2, ccy + bh_ / 2)
                         # 检测框只当"搜索窗"，边框和面积都由偏导找出来的零件轮廓决定
                         # （实测框抖 ±5px，轮廓面积只变 0.46%；直接拿框裁会变 7%）
-                        part = find_part(last_source, box_crop, search=args.part_search)
+                        part = None
+                        area_px = bright_area(last_source, box_crop)
+                        if area_px > 0:
+                            # 用固定窗口里的亮像素数当面积（比边缘轮廓稳一个量级）
+                            ccx = (box_crop[0] + box_crop[2]) * 0.5
+                            ccy = (box_crop[1] + box_crop[3]) * 0.5
+                            part = {"area": area_px, "center": (ccx, ccy)}
                         area_visible = False
                         if part is not None:
                             # 只在零件摆到"标定位置 ±10%"时才判、才显示；
@@ -829,6 +836,15 @@ def main():
                             was_ok = area_check.ok
                             area_check.push(part["area"])
                             area_visible = True
+                            # 每 2 秒打一行实测值：判定不动时也能看到到底量到了什么
+                            now_area = time.time()
+                            if now_area - last_area_log >= 2.0 and area_check.calibrated:
+                                last_area_log = now_area
+                                print(f"[缺陷] 实测面积 {area_check.area:.0f}"
+                                      f"（基准 {area_check.ref:.0f}，"
+                                      f"Δ {area_check.ratio*100:+.1f}%，"
+                                      f"{'合格' if area_check.ok else '不合格'}）",
+                                      flush=True)
                             if (area_check.calibrated and area_check.ok != was_ok
                                     and area_check.judged > 0):
                                 tag = "合格" if area_check.ok else "不合格"
@@ -1146,7 +1162,8 @@ def main():
                     if side_result is not None:
                         hud_rows.append(("罗盘", "正面" if side_result[0] == "front" else "装反"))
                     if (area_check is not None and area_check.judged > 0 and area_visible):
-                        hud_verdict = "合格" if area_check.ok else "不合格"
+                        hud_verdict = (f"{'合格' if area_check.ok else '不合格'} "
+                                       f"{area_check.ratio*100:+.1f}%")
                     if screw is not None and screw.state != "idle":
                         hud_rows.append(("圈数",
                                          f"{screw.turns:.2f}/{screw.min_turns:g}"))

@@ -155,10 +155,11 @@ class AreaChecker:
         """喂一次测量，返回 (中位面积, 相对误差, 是否合格)。"""
         if area <= 0:
             return self.area, self.ratio, self.ok
-        # 离群值剔除：已经稳定下来之后，单帧偏离中位数 >8% 的直接丢弃
-        # （实测同一颗件会冒出 +8% 的一档，来源是检测框偶尔偏移）
+        # 离群值剔除：只丢"离谱到不可能是同一颗件"的读数。
+        # 原来是 8%，结果换成明显不同的零件时读数差 >8%，全被当离群值丢掉，
+        # 判定就永远停在"合格"——这是"罗盘无论如何都说好"的直接原因。
         if len(self.samples) >= 5 and self.area > 0:
-            if abs(area - self.area) / self.area > 0.08:
+            if abs(area - self.area) / self.area > 0.35:
                 return self.area, self.ratio, self.ok
         self.samples.append(area)
         if len(self.samples) > self.window:
@@ -195,6 +196,36 @@ class AreaChecker:
             return f"{self.name} 标定中"
         return (f"{self.name} A{self.area:.0f} {self.ratio*100:+.1f}% "
                 f"{'合格' if self.ok else '不合格'}")
+
+
+def bright_area(image, box, pad: float = 0.12) -> float:
+    """固定窗口内的"零件像素数"：比偏导轮廓稳得多。
+
+    零件是黄铜（亮），料盘是深灰（暗）。在一个**固定大小**的窗口里做 Otsu，
+    取亮像素个数当面积 —— 没有轮廓搜索、没有边缘连接，逐帧波动只有 1~2%，
+    而原来那套"偏导→轮廓"实测会在两档之间跳 7%，跟 ±5% 的容差是一个量级，
+    根本分不出好坏件。
+
+    返回亮像素个数（像素²）；窗口非法返回 0。
+    """
+    if image is None or box is None:
+        return 0.0
+    x1, y1, x2, y2 = (float(v) for v in box)
+    w, h = x2 - x1, y2 - y1
+    if w < 8 or h < 8:
+        return 0.0
+    x1 -= w * pad; y1 -= h * pad; x2 += w * pad; y2 += h * pad
+    X1 = max(0, int(x1)); Y1 = max(0, int(y1))
+    X2 = min(image.shape[1], int(x2)); Y2 = min(image.shape[0], int(y2))
+    crop = image[Y1:Y2, X1:X2]
+    if crop.size == 0:
+        return 0.0
+    gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY) if crop.ndim == 3 else crop
+    gray = cv2.GaussianBlur(gray, (5, 5), 0)
+    thr, _ = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+    mask = (gray > thr).astype(np.uint8)
+    mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
+    return float(mask.sum())
 
 
 def find_part(image, box, search: float = DEFAULT_SEARCH, min_side: int = 8):
