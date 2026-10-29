@@ -1316,7 +1316,7 @@ def main():
                                 else stage_result["label"])
                     if hud_step == "待识别" and assembled_step > 0:
                         hud_step = f"第 {assembled_step} 步"
-                    hud_done = assembled_step
+                    hud_done = max(assembled_step, stage_num if stage_num > 0 else 0)
                     if screw is not None:
                         hud_btn_state = screw.state
                         hud_btn_text = {

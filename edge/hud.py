@@ -122,23 +122,11 @@ def draw(canvas, info: dict, font_big=None, font_small=None) -> None:
     cv2.rectangle(canvas, (bx, by), (bx + bw, by + bh), LINE, 1, cv2.LINE_AA)
     cv2.line(canvas, (bx, by), (bx + bw, by), CYAN, 1, cv2.LINE_AA)
     _chip(canvas, "进行步骤", bx + 12, by + 8, DIM, font_small, bg=PANEL)
-    # 完整性判定贴在底部条中间（画面里不再压徽章）
-    verdict = info.get("verdict")
-    if verdict:
-        from edge.drawing import _measure_label as _ml
-        text = f"完整性 {verdict}"
-        tw = _ml(text, font_small)[0]
-        vx0, vy0 = bx + 306, by + 26
-        cv2.rectangle(canvas, (vx0 - 6, vy0 - 4), (vx0 + tw + 6, vy0 + 34),
-                      PANEL, -1)
-        cv2.rectangle(canvas, (vx0 - 6, vy0 - 4), (vx0 + tw + 6, vy0 + 34),
-                      CYAN, 1, cv2.LINE_AA)
-        _chip(canvas, text, vx0, vy0, WHITE, font_small, bg=PANEL)
-    _chip(canvas, info.get("step") or "待识别", bx + 108, by + 30, WHITE,
+    _chip(canvas, info.get("step") or "待识别", bx + 104, by + 30, WHITE,
           font_big, bg=PANEL)
     done = int(info.get("done", 0))
     for index in range(4):
-        cx_ = bx + 208 + index * 24
+        cx_ = bx + 226 + index * 24
         cy_ = by + bh // 2 + 6
         if index < done:
             cv2.circle(canvas, (cx_, cy_), 8, CYAN, 2, cv2.LINE_AA)
@@ -149,7 +137,6 @@ def draw(canvas, info: dict, font_big=None, font_small=None) -> None:
             cv2.circle(canvas, (cx_, cy_), 8, LINE, 1, cv2.LINE_AA)
         cv2.putText(canvas, str(index), (cx_ - 3, cy_ - 13), cv2.FONT_HERSHEY_SIMPLEX,
                     0.42, DIM, 1, cv2.LINE_AA)
-
     # ---------------- 底部三个按钮 ----------------
     from edge.drawing import _measure_label as _ml2
 
