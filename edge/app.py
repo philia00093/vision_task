@@ -23,6 +23,7 @@ from edge.drawing import (_measure_label, draw_area_verdict, draw_detection, dra
                           row_y,
                           draw_overlay, draw_stage, draw_trail, draw_zone,
                           draw_text_box, load_cjk_font)
+from edge import hud
 from edge.framebuffer import FbWriter
 from edge.grabber import FrameGrabber
 from edge.hand import HandFeed, draw_keypoints
@@ -222,6 +223,9 @@ def main():
     stage_font = load_cjk_font(args.stage_label_size) if detect else None
     # 结论类文字（零件完整性、装配到第几步）单独用大一号字体，屏上更醒目
     verdict_font = load_cjk_font(args.verdict_size) if detect else None
+    # 屏幕层 HUD 用的字号（直接按屏幕分辨率渲染，比缩小的画面文字清楚）
+    hud_small = load_cjk_font(24) if detect else None
+    hud_big = load_cjk_font(34) if detect else None
     # 区域来源：--zones 手工指定 → zones.json（上次锁定的结果）→ 都没有就自动识别
     zone_file = Path(args.zones_file).expanduser() if args.zones_file else \
         ROOT / DEFAULT_ZONES_FILE
@@ -560,6 +564,10 @@ def main():
 
                 # ---------------- 零件：每 --yolo-interval 帧跑一次 YOLO + 每帧卡尔曼预测 ----
                 submitted_now = False
+                hud_rows = []
+                hud_step = "待识别"
+                hud_done = 0
+                hud_btn_state, hud_btn_text, hud_ratio = "idle", "", 0.0
                 submit_seq = 0                     # 这一帧在电脑端的帧号（没提交就是 0）
                 if detect and tracker_parts is not None:
                     # 两种节流：按帧数（--yolo-interval）或按时间（--infer-fps）。
@@ -662,22 +670,15 @@ def main():
 
                 # ---- 触摸按钮 + 支撑杆计转（本机逻辑，不走网络）----
                     if touch is not None and screw is not None:
-                        vh, vw = view.shape[:2]
-                        btn_w, btn_h = 360, 62          # 和底部条里的按钮一致
-                        bx2, by2 = vw - 24, vh - 11
-                        bx1, by1 = bx2 - btn_w, by2 - btn_h
+                        # 按钮画在屏幕的 HUD 上，直接用屏幕坐标判定
+                        _lay = hud.layout(scr_w, scr_h)
+                        bx1, by1, bw_, bh_ = _lay["button"]
+                        bx2, by2 = bx1 + bw_, by1 + bh_
                         screw_rect = (bx1, by1, bx2, by2)
-                        if fb_screen is not None:
-                            sc = min(fb_screen.width / vw, fb_screen.height / vh)
-                            ox = (fb_screen.width - int(round(vw * sc))) // 2
-                            oy = (fb_screen.height - int(round(vh * sc))) // 2
-                        else:
-                            sc, ox, oy = 1.0, 0, 0
                         for tx, ty, pressed in touch.poll():
                             if not pressed:
                                 continue
-                            vx, vy = (tx - ox) / sc, (ty - oy) / sc
-                            if bx1 <= vx <= bx2 and by1 <= vy <= by2:
+                            if bx1 <= tx <= bx2 and by1 <= ty <= by2:
                                 if screw.running:
                                     # 第二次按：装配完成，立刻结算
                                     screw.finish()
@@ -1002,7 +1003,7 @@ def main():
 
                 if detect:
                     # 先占住状态栏区域拿到高度，区域标签与右上角提示据此避开顶部
-                    status_height = draw_overlay(view, "")
+                    status_height = 6
                     for index, zone in enumerate(tracker_zones.drawable()):
                         x1, y1, x2, y2 = zone["box"]
                         color = ZONE_COLORS[index % len(ZONE_COLORS)]
@@ -1120,119 +1121,36 @@ def main():
                         else:
                             status_right = f"yolo {tracker_parts.last_cost_ms:.0f}ms"
                 # 状态栏就地画在 view 上并盖掉刚才的占位黑条
-                draw_overlay(view, status, status_right)
                 annotate = view
 
                 if detect:
-                    # ================= 科技风 HUD =================
-                    vh, vw = view.shape[:2]
-                    CYAN = (255, 229, 0)        # BGR：亮青
-                    DIM = (150, 160, 172)
-                    PANEL = (26, 32, 40)
-
-                    def _bracket(x1_, y1_, x2_, y2_, color=CYAN, size=14, thick=2):
-                        """四角括号：比整圈描边更像仪表。"""
-                        for (qx, qy, dx, dy) in ((x1_, y1_, 1, 1), (x2_, y1_, -1, 1),
-                                                 (x1_, y2_, 1, -1), (x2_, y2_, -1, -1)):
-                            cv2.line(view, (qx, qy), (qx + dx * size, qy), color, thick, cv2.LINE_AA)
-                            cv2.line(view, (qx, qy), (qx, qy + dy * size), color, thick, cv2.LINE_AA)
-
-                    # ---------- 右侧状态面板 ----------
-                    rows = [("工位", tracker_zones.machine_state(), (0, 200, 255))]
+                    hud_rows = [("工位", tracker_zones.machine_state())]
                     if stage_result is not None and stage_result.get("label") != "unknown":
-                        rows.append(("步骤", stage_result["label"], (0, 220, 0)))
+                        hud_rows.append(("步骤", stage_result["label"]))
                     if side_result is not None:
-                        side_label, _r = side_result
-                        rows.append(("罗盘", "正面" if side_label == "front" else "装反",
-                                     (0, 220, 0) if side_label == "front" else (0, 0, 255)))
+                        hud_rows.append(("罗盘", "正面" if side_result[0] == "front" else "装反"))
                     if (area_check is not None and area_check.judged > 0 and area_visible):
-                        rows.append(("完整性", "合格" if area_check.ok else "不合格",
-                                     (0, 220, 0) if area_check.ok else (0, 0, 255)))
+                        hud_rows.append(("完整性", "合格" if area_check.ok else "不合格"))
                     if screw is not None and screw.state != "idle":
-                        rows.append(("圈数", f"{screw.turns:.2f}/{screw.min_turns:g}",
-                                     (0, 220, 255)))
-                    px2 = vw - 20
-                    px1 = px2 - 250
-                    py1 = 60
-                    row_h = 46
-                    py2 = py1 + 46 + row_h * len(rows)
-                    cv2.rectangle(view, (px1, py1), (px2, py2), PANEL, -1)
-                    _bracket(px1, py1, px2, py2)
-                    cv2.putText(view, "STATUS", (px1 + 14, py1 + 28),
-                                cv2.FONT_HERSHEY_SIMPLEX, 0.45, DIM, 1, cv2.LINE_AA)
-                    ry = py1 + 40
-                    for name, value, color in rows:
-                        draw_text_box(view, name, px1 + 12, ry, DIM,
-                                      font=label_font, bg=PANEL)
-                        draw_text_box(view, value, px2 - 12, ry, color,
-                                      font=label_font, right=True, bg=PANEL)
-                        ry += row_h
-
-                    # ---------- 底部：进行步骤 ----------
-                    bar_h = 96
-                    y0 = vh - bar_h
-                    cv2.rectangle(view, (0, y0), (vw, vh), (18, 23, 30), -1)
-                    cv2.line(view, (0, y0), (vw, y0), CYAN, 2, cv2.LINE_AA)
-                    draw_text_box(view, "进行步骤", 26, y0 + 6, DIM,
-                                  font=label_font, bg=(18, 23, 30))
-                    if stage_result is not None and stage_result.get("label") != "unknown":
-                        step_text = stage_result["label"]
-                    elif assembled_step > 0:
-                        step_text = f"第 {assembled_step} 步"
-                    else:
-                        step_text = "待识别"
-                    draw_text_box(view, step_text, 26, y0 + 36, (0, 220, 0),
-                                  font=verdict_font or label_font, bg=(18, 23, 30))
-                    done = assembled_step
-                    for index in range(4):
-                        cx_ = 330 + index * 44
-                        cy_ = y0 + 62
-                        if index < done:
-                            cv2.circle(view, (cx_, cy_), 9, (0, 220, 0), -1, cv2.LINE_AA)
-                        elif index == done:
-                            cv2.circle(view, (cx_, cy_), 9, CYAN, 2, cv2.LINE_AA)
-                            cv2.circle(view, (cx_, cy_), 4, CYAN, -1, cv2.LINE_AA)
-                        else:
-                            cv2.circle(view, (cx_, cy_), 9, (70, 78, 90), 2, cv2.LINE_AA)
-                        cv2.putText(view, str(index), (cx_ - 4, cy_ - 14),
-                                    cv2.FONT_HERSHEY_SIMPLEX, 0.4, DIM, 1, cv2.LINE_AA)
-
-                    # ---------- 底部右侧：开始装配支撑杆 按钮 ----------
+                        hud_rows.append(("圈数",
+                                         f"{screw.turns:.2f}/{screw.min_turns:g}"))
+                    hud_step = ("待识别" if stage_result is None
+                                or stage_result.get("label") == "unknown"
+                                else stage_result["label"])
+                    if hud_step == "待识别" and assembled_step > 0:
+                        hud_step = f"第 {assembled_step} 步"
+                    hud_done = assembled_step
                     if screw is not None:
-                        btn_w, btn_h = 340, 58
-                        bx2, by2 = vw - 24, vh - 19
-                        bx1, by1 = bx2 - btn_w, by2 - btn_h
-                        color = {"idle": (200, 120, 0), "running": (0, 150, 200),
-                                 "ok": (0, 160, 0), "ng": (0, 0, 200)}.get(
-                                     screw.state, (200, 120, 0))
-                        radius = 14
-                        cv2.rectangle(view, (bx1 + radius, by1), (bx2 - radius, by2),
-                                      color, -1)
-                        cv2.rectangle(view, (bx1, by1 + radius), (bx2, by2 - radius),
-                                      color, -1)
-                        for cx_ in (bx1 + radius, bx2 - radius):
-                            for cy_ in (by1 + radius, by2 - radius):
-                                cv2.circle(view, (cx_, cy_), radius, color, -1, cv2.LINE_AA)
-                        if screw.state == "idle":
-                            btn_text = "开始装配支撑杆"
-                        elif screw.state == "running":
-                            btn_text = f"装配中 {screw.turns:.2f} / {screw.min_turns:g} 圈"
-                        elif screw.state == "ok":
-                            btn_text = f"完成 {screw.turns:.2f} 圈 合格"
-                        else:
-                            btn_text = f"不合格 {screw.turns:.2f} 圈"
-                        draw_text_box(view, btn_text, bx1 + 20, by1 + 12,
-                                      (255, 255, 255), font=label_font)
-                        if screw.state == "running":
-                            ratio = min(1.0, max(0.0, screw.turns / max(screw.min_turns, 1e-6)))
-                            pb_x1, pb_x2 = bx1 + 20, bx2 - 20
-                            pb_y1, pb_y2 = by2 - 12, by2 - 7
-                            cv2.rectangle(view, (pb_x1, pb_y1), (pb_x2, pb_y2),
-                                          (20, 24, 30), -1)
-                            if ratio > 0:
-                                cv2.rectangle(view, (pb_x1, pb_y1),
-                                              (pb_x1 + int((pb_x2 - pb_x1) * ratio), pb_y2),
-                                              (90, 220, 120), -1)
+                        hud_btn_state = screw.state
+                        hud_btn_text = {
+                            "idle": "开始装配支撑杆",
+                            "running": "结束并结算",
+                            "ok": "已合格",
+                            "ng": "不合格",
+                        }.get(screw.state, "开始")
+                        hud_ratio = min(1.0, max(0.0, screw.turns / max(screw.min_turns, 1e-6)))
+                    else:
+                        hud_btn_state, hud_btn_text, hud_ratio = "idle", "", 0.0
 
                 # ---- 数据采集：数字键或按钮点击 ----                # ---- 数据采集：数字键或按钮点击 ----
                 # 默认存**干净帧**（没有区域框/零件框/状态栏/按钮），这样误识别的框不会被
@@ -1295,7 +1213,17 @@ def main():
                         next_tick = time.time()               # 落后太多就重新对齐，不追帧
 
                 if fb_screen is not None:
-                    fb_screen.show(annotate)                  # 外接屏：整帧直接写 framebuffer
+                    lay = hud.layout(scr_w, scr_h)
+                    _rtt = (tracker_parts.runner.remote.round_trip_ms
+                            if tracker_parts is not None
+                            and tracker_parts.runner.remote is not None else 0.0)
+                    hud_info = {"rows": hud_rows, "step": hud_step, "done": hud_done,
+                                "btn_state": hud_btn_state, "btn_text": hud_btn_text,
+                                "ratio": hud_ratio,
+                                "footer": f"{fps_now:.0f} fps   net {_rtt:.0f} ms"}
+                    fb_screen.show(annotate, area=lay["video"],
+                                   overlay=lambda canvas, _i=hud_info: hud.draw(
+                                       canvas, _i, hud_big, hud_small))
                     keys_pressed = 255
                 elif show_window:
                     cv2.imshow(WINDOW, annotate)

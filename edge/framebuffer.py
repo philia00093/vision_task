@@ -111,11 +111,32 @@ class FbWriter:
         return data
 
     # ------------------------------------------------------------ 对外
-    def show(self, frame) -> None:
-        """显示一帧（BGR，任意尺寸，内部缩放）。"""
+    def show(self, frame, overlay=None, area=None) -> None:
+        """显示一帧（BGR，任意尺寸）。
+
+        area 给了就把画面缩进这块屏幕矩形（其余地方黑着，留给 HUD）；
+        overlay(canvas) 在写入前调用，可以按**屏幕分辨率**画 HUD（字更大更清晰）。
+        """
         if frame is None or frame.size == 0:
             return
-        screen = self._fit(self._rotate(frame))
+        frame = self._rotate(frame)
+        if area is None and overlay is None:
+            screen = self._fit(frame)
+        else:
+            screen = np.zeros((self.height, self.width, 3), np.uint8)
+            x, y, w, h = area if area is not None else (0, 0, self.width, self.height)
+            fh, fw = frame.shape[:2]
+            scale = min(w / fw, h / fh)
+            nw, nh = max(1, int(round(fw * scale))), max(1, int(round(fh * scale)))
+            view = cv2.resize(frame, (nw, nh), interpolation=cv2.INTER_LINEAR)
+            x += (w - nw) // 2
+            y += (h - nh) // 2
+            screen[y:y + nh, x:x + nw] = view
+        if overlay is not None:
+            try:
+                overlay(screen)
+            except Exception as error:
+                print(f"[HUD] 画失败：{type(error).__name__}: {error}", flush=True)
         data = self._encode(screen)
         os.pwrite(self.fd, data, 0)
         self.frames += 1
