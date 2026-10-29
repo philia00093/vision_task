@@ -250,10 +250,14 @@ def find_part(image, box, search: float = DEFAULT_SEARCH, min_side: int = 8,
     window = image[Y1:Y2, X1:X2]
     if window.size == 0:
         return None
-    # 先做卷积：中值去椒盐 → 高斯压噪声 → Sobel 求偏导
+    # 先做卷积：中值去椒盐 → 高斯压噪声 → 直方图归一化（CLAHE）→ Sobel 求偏导
     gray = cv2.cvtColor(window, cv2.COLOR_BGR2GRAY)
     gray = cv2.medianBlur(gray, 3)
-    gray = cv2.GaussianBlur(gray, (9, 9), 0).astype(np.float32)
+    gray = cv2.GaussianBlur(gray, (9, 9), 0)
+    # CLAHE：局部对比度归一化。换灯/换角度时梯度幅值不再整体漂，
+    # 标定帧定下的那个固定阈值才能一直有效
+    clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
+    gray = clahe.apply(gray).astype(np.float32)
     gx = cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3)
     gy = cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=3)
     mag = cv2.magnitude(gx, gy)
