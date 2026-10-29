@@ -292,14 +292,28 @@ def find_part(image, box, search: float = DEFAULT_SEARCH, min_side: int = 8,
     # 面积只算"零件材料"：外轮廓围起来的区域里，亮的那部分。
     # 轮子辐条之间的空隙是背景（暗），不再算进面积里 —— 之前用 contourArea
     # 把外轮廓整个圈起来（连空洞一起算），辐条间一旦连上/断开面积就跳。
-    sil = np.zeros(mask.shape, np.uint8)
-    cv2.drawContours(sil, [best], -1, 255, -1)
     if bright_thr is None:
         bright_thr, _ = cv2.threshold(gray_u8, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
         bright_thr = float(bright_thr)
-    material = (gray_u8 > bright_thr) & (sil > 0)
+    # 材料 = 亮像素，并且只留**离窗心最近的那一大块**（防止把旁边的反光/别的零件算进来）
+    bright = (gray_u8 > bright_thr).astype(np.uint8)
+    bright = cv2.morphologyEx(bright, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
+    count, labels, stats, centroids = cv2.connectedComponentsWithStats(bright, 8)
+    material = np.zeros_like(bright)
+    best_area, best_dist = 0, 1e18
+    for index in range(1, count):
+        blob = int(stats[index, cv2.CC_STAT_AREA])
+        if blob < 40:
+            continue
+        cx_, cy_ = centroids[index]
+        dist = (cx_ - cx0) ** 2 + (cy_ - cy0) ** 2
+        if blob > best_area * 1.6 or (blob >= best_area * 0.6 and dist < best_dist):
+            best_area, best_dist = blob, dist
+            chosen = index
+    if best_area > 0:
+        material = (labels == chosen).astype(np.uint8)
     area = float(material.sum())
-    area = area if area > 0 else float(cv2.contourArea(best))
+    sil = material
     bx, by, bw, bh = cv2.boundingRect(best)
     (mx, my), radius = cv2.minEnclosingCircle(best)
     return {
