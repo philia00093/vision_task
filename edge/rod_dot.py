@@ -48,6 +48,22 @@ def red_mask(image: np.ndarray) -> np.ndarray:
     return mask
 
 
+def circumcenter(p1, p2, p3):
+    """三点外接圆圆心；三点共线/太近时返回 None。"""
+    ax, ay = float(p1[0]), float(p1[1])
+    bx, by = float(p2[0]), float(p2[1])
+    cx, cy = float(p3[0]), float(p3[1])
+    d = 2.0 * (ax * (by - cy) + bx * (cy - ay) + cx * (ay - by))
+    if abs(d) < 1e-6:
+        return None
+    a2 = ax * ax + ay * ay
+    b2 = bx * bx + by * by
+    c2 = cx * cx + cy * cy
+    ux = (a2 * (by - cy) + b2 * (cy - ay) + c2 * (ay - by)) / d
+    uy = (a2 * (cx - bx) + b2 * (ax - cx) + c2 * (bx - ax)) / d
+    return (ux, uy)
+
+
 class RodDot:
     """红点偏心旋转计数。"""
 
@@ -92,6 +108,19 @@ class RodDot:
         self.last_center = None          # 上一帧的轴心（换轴心时这一帧不累加）
 
     # ------------------------------------------------------------ 内部
+    def set_center(self, x: float, y: float, persist: bool = True) -> None:
+        """手动标定的圆心：锁定，不再被拟合覆盖（拟合只是在没标定时兜底）。"""
+        self.center = (float(x), float(y))
+        self.seed = (float(x), float(y))
+        self._center_src = "calib"
+        self.last_center = None
+        self.last_angle = None
+        self.track.clear()                    # 标定前的点不算
+        self.total_rad = 0.0
+        self.loose_rad = 0.0
+        if persist:
+            self._save_center(self.center)
+
     def _load_center(self) -> None:
         """开机读上次标定好的圆心（相机没挪就能直接用）。"""
         if not self.center_file:
@@ -261,7 +290,8 @@ class RodDot:
         # 轴心每 10 帧才重算一次：每帧重算会跟着检测框抖 ±2px，
         # 半径 60px 时就是 ±2° 的噪声，长期累计会把圈数带偏。
         self._center_tick += 1
-        if self.center is None or self._center_tick % 10 == 0:
+        if self.center is None or (self._center_tick % 10 == 0
+                                   and self._center_src != "calib"):
             fitted = self._fit_center(fallback)
             if fitted is not None and self.seed is not None:
                 # 拟合圆心离"盘心"太远，说明点还没转开/认到别的点，别跟着跑
