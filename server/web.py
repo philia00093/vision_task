@@ -36,6 +36,8 @@ PAGE_HTML = """<!doctype html>
 <body>
 <header>
   <h1>识别服务 · 监控台</h1>
+  <a class="tag" id="toMonitor" target="_blank" rel="noopener"
+     style="text-decoration:none">监控台 2000 ↗</a>
   <span id="link" class="tag">连接中…</span>
   <span class="tag" id="srcTag">画面源：—</span>
   <span class="tag" id="stat">—</span>
@@ -193,5 +195,7 @@ labelToggle.addEventListener('change', draw);
   } catch (e) { /* /health 失败也没关系，后面拉流会报错 */ }
   applyMode();
 })();
+
+document.getElementById('toMonitor').href = 'http://' + location.hostname + ':2000/';
 </script></body></html>
 """

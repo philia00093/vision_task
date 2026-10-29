@@ -48,6 +48,10 @@ bash deploy/run_all.sh --stop    # 全停
 | 识别服务（状态 + 采集按钮） | http://127.0.0.1:8080 | http://<电脑IP>:8080 |
 | 监控台（实时画面 + 框 + 曲线） | http://127.0.0.1:2000 | http://<电脑IP>:2000 |
 
+监控台（2000）是一块完整的页面：左边实时画面 + 检测框，右边当前步骤、罗盘正反、
+推理/帧龄/帧率三项指标、最近两分钟曲线，下面能按 base/support/compass/top 一键存样本。
+快捷键：空格暂停、`B` 开关框、`F` 全屏、`S` 保存。识别服务页面（8080）右上角有入口。
+
 树莓派上的末端参数在 `/usr/local/sbin/vision-edge-start.sh`，改完 `sudo systemctl restart vision-edge`。
 
 ## 关键机制

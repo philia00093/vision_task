@@ -36,6 +36,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 # ---------------------------------------------------------------- 采样
@@ -53,10 +54,12 @@ class Sampler:
         self.error = ""
         self.last_count: int | None = None
         self.last_count_time = 0.0
+        self._counts: deque = deque(maxlen=40)   # (时间, 上游帧号)，算帧率用
         self.fps = 0.0
         self.history: list[dict] = []
         self.history_max = min(history, 120)          # 只留 2 分钟，别把页面拖重
         self.samples = 0
+        self.names: dict = {}                # 类别 id → 名字（从上游 /health 拿一次）
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._loop, name="sampler", daemon=True)
         self._thread.start()
@@ -74,6 +77,14 @@ class Sampler:
                 state = json.loads(self._get("/state").decode("utf-8"))
                 jpeg = self._get("/frame.jpg")
                 elapsed = (time.time() - started) * 1000.0
+                if not self.names:               # 第一次连上顺便问一次类别名
+                    try:
+                        health = json.loads(self._get("/health").decode("utf-8"))
+                        with self.lock:
+                            self.names = {int(i): str(n)
+                                          for i, n in enumerate(health.get("names") or [])}
+                    except Exception:
+                        pass
                 with self.lock:
                     self.state = state
                     self.jpeg = jpeg if jpeg else self.jpeg
@@ -89,16 +100,29 @@ class Sampler:
             self._stop.wait(self.period)
 
     def _update_fps(self, state: dict) -> None:
+        """帧率 = 最近 2 秒内上游帧号的增量 / 时间。
+
+        不能用"相邻两次轮询的差"：count 是一阵一阵涨的（回包抖动），
+        0.2 秒里有时涨 6 帧、有时 0 帧，瞬时值会在 0~30 之间乱跳。
+        """
         count = state.get("count")
         now = time.time()
-        if isinstance(count, int):
-            if self.last_count is not None and now > self.last_count_time:
-                delta = count - self.last_count
-                if delta >= 0:
-                    rate = delta / (now - self.last_count_time)
-                    # 指数平滑，避免一跳一跳
-                    self.fps = rate if self.fps == 0.0 else self.fps * 0.6 + rate * 0.4
-            self.last_count, self.last_count_time = count, now
+        if not isinstance(count, int):
+            return
+        self._counts.append((now, count))
+        self.last_count, self.last_count_time = count, now
+        base = None
+        for stamp, value in self._counts:
+            if now - stamp <= 2.0:
+                base = (stamp, value)
+                break
+        if base is None:
+            return
+        span = now - base[0]
+        if span < 0.4:
+            return
+        rate = max(0.0, (count - base[1]) / span)
+        self.fps = rate if self.fps == 0.0 else self.fps * 0.4 + rate * 0.6
 
     def _push_history(self, state: dict) -> None:
         self.samples += 1
@@ -117,7 +141,7 @@ class Sampler:
             return {"state": dict(self.state), "fetch_ms": self.fetch_ms,
                     "ok": self.upstream_ok, "error": self.error, "fps": self.fps,
                     "history": list(self.history), "samples": self.samples,
-                    "jpeg": self.jpeg}
+                    "names": dict(self.names), "jpeg": self.jpeg}
 
     def frame(self):
         with self.lock:
@@ -143,179 +167,424 @@ class Sampler:
 # ---------------------------------------------------------------- 页面
 PAGE = r"""<!doctype html>
 <html lang="zh"><head><meta charset="utf-8">
-<title>延时监控 · vision_task</title>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>装配工位 · 监控台</title>
 <style>
- :root{color-scheme:dark}
- body{margin:0;background:#0f1216;color:#dfe4ea;font:14px/1.5 system-ui,"Microsoft YaHei",sans-serif}
- header{display:flex;gap:14px;align-items:center;padding:8px 14px;background:#171b21;
-        border-bottom:1px solid #262c34;flex-wrap:wrap}
- h1{font-size:15px;margin:0 8px 0 0}
- .tag{padding:2px 8px;border-radius:10px;background:#262c34;font-size:12px}
- .ok{background:#1f6f3f}.bad{background:#7a2b2b}
- main{display:flex;gap:14px;padding:12px;align-items:flex-start;flex-wrap:wrap}
- #wrap{position:relative;flex:0 0 auto;background:#000;border:1px solid #262c34;border-radius:6px;overflow:hidden}
- canvas{display:block;max-width:min(72vw,1100px);height:auto}
- aside{flex:1 1 320px;min-width:300px;max-width:420px;background:#171b21;border:1px solid #262c34;
-       border-radius:6px;padding:12px 14px}
- .row{display:flex;justify-content:space-between;margin:6px 0}
- .big{font-size:22px;font-variant-numeric:tabular-nums}
- .muted{color:#8b949e}
- .bar{height:6px;background:#262c34;border-radius:3px;overflow:hidden;margin-top:4px}
- .bar>i{display:block;height:100%;background:#3fb950;width:0%}
- h2{font-size:12px;color:#8b949e;margin:16px 0 6px;letter-spacing:.05em;text-transform:uppercase}
+:root{
+  color-scheme:dark;
+  --bg:#0a0d13; --panel:#121722; --panel2:#0f141d; --line:#1f2733;
+  --txt:#e6edf3; --mut:#8b949e; --dim:#5c6773;
+  --green:#3fb950; --blue:#58a6ff; --amber:#d29922; --red:#f85149; --purple:#bc8cff;
+  --radius:12px;
+}
+*{box-sizing:border-box}
+html,body{height:100%}
+body{margin:0;background:radial-gradient(1200px 600px at 20% -10%,#141b28 0%,var(--bg) 55%);
+     color:var(--txt);font:14px/1.55 ui-sans-serif,system-ui,"Microsoft YaHei",sans-serif}
+button{font:inherit}
+.top{display:flex;align-items:center;gap:14px;padding:12px 20px;
+     border-bottom:1px solid var(--line);background:rgba(10,13,19,.85);
+     backdrop-filter:blur(8px);position:sticky;top:0;z-index:20}
+.brand{display:flex;align-items:center;gap:10px;font-size:15px}
+.brand b{font-weight:600;letter-spacing:.02em}
+.dot{width:9px;height:9px;border-radius:50%;background:var(--dim);box-shadow:0 0 0 3px rgba(255,255,255,.03)}
+.dot.ok{background:var(--green);box-shadow:0 0 10px rgba(63,185,80,.65)}
+.dot.bad{background:var(--red);box-shadow:0 0 10px rgba(248,81,73,.6)}
+.sep{color:var(--dim)}
+.muted{color:var(--mut)}
+.meta{margin-left:auto;display:flex;gap:8px;flex-wrap:wrap}
+.chip{padding:4px 10px;border:1px solid var(--line);border-radius:999px;background:var(--panel2);
+      color:var(--mut);font-size:12px;font-variant-numeric:tabular-nums;white-space:nowrap}
+.chip b{color:var(--txt);font-weight:600}
+
+main{display:grid;grid-template-columns:minmax(0,1fr) 372px;gap:16px;padding:16px 20px 28px;
+     max-width:1560px;margin:0 auto;align-items:start}
+@media (max-width:1080px){ main{grid-template-columns:minmax(0,1fr)} }
+
+.panel{background:linear-gradient(180deg,var(--panel) 0%,var(--panel2) 100%);
+       border:1px solid var(--line);border-radius:var(--radius);overflow:hidden}
+
+.video{display:flex;flex-direction:column}
+.stage{position:relative;background:#05070a;line-height:0;min-height:220px;display:flex;
+       align-items:center;justify-content:center}
+#view{width:100%;height:auto;display:block;max-height:calc(100vh - 210px);object-fit:contain}
+.badges{position:absolute;left:12px;top:12px;display:flex;gap:8px;line-height:1.4}
+.badge{font-size:12px;padding:3px 9px;border-radius:999px;background:rgba(0,0,0,.55);
+       border:1px solid rgba(255,255,255,.12);color:#dfe4ea;backdrop-filter:blur(4px)}
+.badge.live{color:#7ee787;border-color:rgba(126,231,135,.35)}
+.badge.pause{color:#ffd479;border-color:rgba(255,212,121,.35)}
+.toolbar{display:flex;align-items:center;gap:8px;padding:10px 12px;border-top:1px solid var(--line);
+         background:rgba(15,20,29,.7);flex-wrap:wrap}
+.toolbar .grow{flex:1}
+.toolbar .hint{color:var(--dim);font-size:12px}
+button.tool{background:#18202c;border:1px solid var(--line);color:var(--txt);border-radius:8px;
+            padding:6px 12px;cursor:pointer;transition:.15s;display:inline-flex;gap:6px;align-items:center}
+button.tool:hover{background:#1e2836;border-color:#2c3949}
+button.tool.on{background:rgba(88,166,255,.16);border-color:rgba(88,166,255,.45);color:#cfe6ff}
+
+.side{display:flex;flex-direction:column;gap:14px}
+.panel .hd{display:flex;align-items:center;justify-content:space-between;padding:12px 14px 0}
+.label{font-size:11px;letter-spacing:.08em;text-transform:uppercase;color:var(--dim)}
+
+.state{padding:14px 16px 16px}
+.stateRow{display:flex;align-items:flex-start;gap:14px}
+.stepBox{flex:1;min-width:0}
+.step{font-size:30px;font-weight:650;line-height:1.15;margin-top:2px;letter-spacing:.01em}
+.step small{font-size:14px;color:var(--mut);font-weight:500;margin-left:6px}
+.sub{color:var(--mut);font-size:12px;margin-top:2px;font-variant-numeric:tabular-nums}
+.pillCol{display:flex;flex-direction:column;gap:8px;align-items:flex-end}
+.pill{font-size:12px;padding:5px 10px;border-radius:999px;border:1px solid var(--line);
+      background:var(--panel2);color:var(--mut);white-space:nowrap}
+.pill.good{color:#7ee787;border-color:rgba(126,231,135,.35);background:rgba(63,185,80,.10)}
+.pill.bad{color:#ff7b72;border-color:rgba(248,81,73,.35);background:rgba(248,81,73,.10)}
+.dets{display:flex;flex-wrap:wrap;gap:8px;margin-top:14px;min-height:28px}
+.det{display:inline-flex;align-items:center;gap:7px;padding:4px 10px;border-radius:8px;
+     background:rgba(255,255,255,.035);border:1px solid var(--line);font-size:12px}
+.det i{width:8px;height:8px;border-radius:2px;display:inline-block}
+.det b{font-weight:600;font-variant-numeric:tabular-nums}
+.det span{color:var(--dim)}
+
+.metrics{display:grid;grid-template-columns:1fr 1fr;gap:1px;background:var(--line)}
+.metric{background:var(--panel2);padding:12px 14px;display:flex;flex-direction:column;gap:2px}
+.metric span{font-size:11px;color:var(--dim);letter-spacing:.06em;text-transform:uppercase}
+.metric b{font-size:20px;font-weight:600;font-variant-numeric:tabular-nums}
+.metric b em{font-style:normal;font-size:12px;color:var(--mut);margin-left:3px;font-weight:500}
+
+.save{padding:14px 16px 16px}
+.chips{display:flex;flex-wrap:wrap;gap:8px;margin:10px 0}
+button.chipBtn{background:#18202c;border:1px solid var(--line);color:var(--txt);border-radius:8px;
+               padding:6px 12px;cursor:pointer}
+button.chipBtn:hover{border-color:#33414f;background:#1e2836}
+.custom{display:flex;gap:8px}
+.custom input{flex:1;min-width:0;background:#0b0f16;border:1px solid var(--line);border-radius:8px;
+              padding:7px 10px;color:var(--txt);outline:none}
+.custom input:focus{border-color:#33414f}
+button.primary{background:#238636;border:1px solid #2ea043;color:#fff;border-radius:8px;
+               padding:7px 14px;cursor:pointer;font-weight:600}
+button.primary:hover{background:#2ea043}
+.msg{font-size:12px;color:var(--mut);margin-top:8px;min-height:18px}
+
+.chart{padding:14px 16px 12px}
+#chart{width:100%;height:110px;display:block;margin-top:8px}
+.legend{display:flex;gap:14px;margin-top:8px;font-size:12px;color:var(--mut);flex-wrap:wrap}
+.legend i{display:inline-block;width:12px;height:3px;border-radius:2px;margin-right:6px;
+          vertical-align:middle}
+
+.toast{position:fixed;right:20px;bottom:20px;display:flex;flex-direction:column;gap:8px;z-index:40}
+.toast div{background:#161d29;border:1px solid var(--line);border-left:3px solid var(--green);
+           border-radius:8px;padding:10px 14px;font-size:13px;box-shadow:0 10px 30px rgba(0,0,0,.45);
+           animation:in .18s ease-out}
+.toast div.err{border-left-color:var(--red)}
+@keyframes in{from{opacity:0;transform:translateY(6px)}to{opacity:1;transform:none}}
 </style></head><body>
-<header>
-  <h1>延时监控</h1>
-  <span class="tag" id="link">连接中…</span>
-  <span class="tag muted" id="src">—</span>
-  <span class="tag muted" id="peak">—</span>
-</header>
+
+<div class="top">
+  <div class="brand"><span class="dot" id="dot"></span><b>装配工位</b>
+    <span class="sep">/</span><span class="muted" id="conn">连接中…</span></div>
+  <div class="meta">
+    <span class="chip" id="cRes">—</span>
+    <span class="chip" id="cFrame">第 <b>—</b> 帧</span>
+    <span class="chip" id="cFps"><b>—</b> fps</span>
+  </div>
+</div>
+
 <main>
-  <div id="wrap"><canvas id="view" width="1280" height="960"></canvas></div>
-  <aside>
-    <h2>实时</h2>
-    <div class="row"><span>推理耗时</span><span class="big" id="infer">–</span></div>
-    <div class="row"><span>帧龄（上游多久前收到帧）</span><span class="big" id="age">–</span></div>
-    <div class="row"><span>实际收到帧率</span><span class="big" id="fps">–</span></div>
-    <div class="row"><span>拉取往返（本机）</span><span class="big" id="fetch">–</span></div>
-    <div class="row muted"><span>上游帧序号</span><span id="count">–</span></div>
-    <div class="row muted"><span>检出目标</span><span id="det">–</span></div>
-
-    <h2>保存</h2>
-    <div class="row">
-      <input id="label" type="text" placeholder="标签（可空）"
-             style="flex:1;background:#0d1117;color:#dfe4ea;border:1px solid #30363d;
-                    border-radius:4px;padding:4px 6px">
-      <button id="save" style="margin-left:8px;background:#238636;color:#fff;border:0;
-              border-radius:4px;padding:5px 12px;cursor:pointer">保存当前帧</button>
+  <section class="panel video">
+    <div class="stage">
+      <canvas id="view" width="900" height="500"></canvas>
+      <div class="badges">
+        <span class="badge live" id="bLive">● LIVE</span>
+        <span class="badge pause" id="bPause" hidden>⏸ 已暂停</span>
+      </div>
     </div>
-    <p class="muted" id="saveMsg" style="margin:6px 0 0"></p>
+    <div class="toolbar">
+      <button class="tool" id="btnPause">⏸ 暂停</button>
+      <button class="tool on" id="btnBoxes">▣ 检测框</button>
+      <button class="tool" id="btnFull">⛶ 全屏</button>
+      <span class="grow"></span>
+      <span class="hint">空格暂停 · B 框 · F 全屏 · S 保存</span>
+    </div>
+  </section>
 
-    <h2>最近 2 分钟</h2>
-    <div class="row"><span class="muted">推理</span><span class="muted" id="inferStat">–</span></div>
-    <div class="bar"><i id="inferBar" style="background:#3fb950"></i></div>
-    <div class="row"><span class="muted">帧龄</span><span class="muted" id="ageStat">–</span></div>
-    <div class="bar"><i id="ageBar" style="background:#d29922"></i></div>
-    <div class="row"><span class="muted">帧率</span><span class="muted" id="fpsStat">–</span></div>
-    <div class="bar"><i id="fpsBar" style="background:#58a6ff"></i></div>
-    <canvas id="chart" width="380" height="90" style="width:100%;margin-top:10px"></canvas>
-    <p class="muted" id="note" style="margin:8px 0 0"></p>
+  <aside class="side">
+    <section class="panel state">
+      <div class="stateRow">
+        <div class="stepBox">
+          <div class="label">当前步骤</div>
+          <div class="step" id="stepName">—</div>
+          <div class="sub" id="stepSub">等待阶段识别…</div>
+        </div>
+        <div class="pillCol">
+          <div class="pill" id="pillCompass">罗盘 —</div>
+          <div class="pill" id="pillDet">— 个零件</div>
+        </div>
+      </div>
+      <div class="dets" id="dets"></div>
+    </section>
+
+    <section class="panel metrics">
+      <div class="metric"><span>推理耗时</span><b id="mInfer">–<em>ms</em></b></div>
+      <div class="metric"><span>帧龄</span><b id="mAge">–<em>s</em></b></div>
+      <div class="metric"><span>接收帧率</span><b id="mFps">–<em>fps</em></b></div>
+      <div class="metric"><span>拉取往返</span><b id="mFetch">–<em>ms</em></b></div>
+    </section>
+
+    <section class="panel save">
+      <div class="label">采集样本（存上游原始帧，无画框）</div>
+      <div class="chips" id="chips">
+        <button class="chipBtn" data-label="base">base</button>
+        <button class="chipBtn" data-label="support">support</button>
+        <button class="chipBtn" data-label="compass">compass</button>
+        <button class="chipBtn" data-label="top">top</button>
+        <button class="chipBtn" data-label="all">整帧</button>
+      </div>
+      <div class="custom">
+        <input id="label" placeholder="自定义标签（可空）">
+        <button class="primary" id="btnSave">保存</button>
+      </div>
+      <div class="msg" id="saveMsg"></div>
+    </section>
+
+    <section class="panel chart">
+      <div class="label">最近两分钟</div>
+      <canvas id="chart" width="760" height="220"></canvas>
+      <div class="legend">
+        <span><i style="background:#3fb950"></i>推理 ms</span>
+        <span><i style="background:#d29922"></i>帧龄 s</span>
+        <span><i style="background:#58a6ff"></i>帧率 fps</span>
+      </div>
+    </section>
   </aside>
 </main>
-<script>
-const cv = document.getElementById('view'), ctx = cv.getContext('2d');
-const chart = document.getElementById('chart'), cctx = chart.getContext('2d');
-const el = id => document.getElementById(id);
-let imgSize = [0,0];
+<div class="toast" id="toast"></div>
 
-function drawChart(hist){
+<script>
+const cv = document.getElementById('view');
+const ctx = cv.getContext('2d');
+const chart = document.getElementById('chart');
+const cctx = chart.getContext('2d');
+const $ = (id) => document.getElementById(id);
+
+const COLORS = {0:'#58a6ff', 1:'#d29922', 2:'#3fb950', 3:'#bc8cff', 4:'#8b949e'};
+const STEP_NAMES = {0:'第 0 步', 1:'第 1 步', 2:'第 2 步', 3:'第 3 步', 4:'已完成'};
+let names = {};
+let paused = false;
+let showBoxes = true;
+let lastStats = null;
+let lastBmp = null;
+
+function toast(text, bad) {
+  const box = document.createElement('div');
+  if (bad) box.className = 'err';
+  box.textContent = text;
+  $('toast').appendChild(box);
+  setTimeout(() => { box.style.opacity = '0'; box.style.transition = 'opacity .3s'; }, 2200);
+  setTimeout(() => box.remove(), 2600);
+}
+
+function num(v, digits) {
+  return (v === null || v === undefined || isNaN(v)) ? '–' : Number(v).toFixed(digits);
+}
+
+/* ---------------- 画面 ---------------- */
+function drawFrame(bmp, st) {
+  if (cv.width !== bmp.width || cv.height !== bmp.height) {
+    cv.width = bmp.width; cv.height = bmp.height;
+  }
+  ctx.clearRect(0, 0, cv.width, cv.height);
+  ctx.drawImage(bmp, 0, 0);
+  if (!showBoxes) return;
+
+  const boxes = st.boxes || [];
+  ctx.lineWidth = Math.max(2, cv.width / 420);
+  ctx.font = Math.max(13, cv.width / 62) + 'px ui-sans-serif,system-ui';
+  ctx.textBaseline = 'bottom';
+  for (const b of boxes) {
+    const [x1, y1, x2, y2, cls, conf] = b;
+    const color = COLORS[cls] || '#8b949e';
+    ctx.strokeStyle = color;
+    ctx.strokeRect(x1, y1, x2 - x1, y2 - y1);
+    const label = (names[cls] || ('cls' + cls)) + ' ' + Number(conf).toFixed(2);
+    const tw = ctx.measureText(label).width + 10;
+    const th = parseInt(ctx.font) + 8;
+    const ly = Math.max(th, y1);
+    ctx.fillStyle = 'rgba(5,8,12,.72)';
+    ctx.fillRect(x1, ly - th, tw, th);
+    ctx.fillStyle = color;
+    ctx.fillText(label, x1 + 5, ly - 4);
+  }
+}
+
+function drawChart(hist) {
   const w = chart.width, h = chart.height;
-  cctx.clearRect(0,0,w,h);
-  cctx.strokeStyle = '#262c34'; cctx.lineWidth = 1;
-  cctx.beginPath(); cctx.moveTo(0,h-0.5); cctx.lineTo(w,h-0.5); cctx.stroke();
-  if (hist.length < 2) return;
+  cctx.clearRect(0, 0, w, h);
+  cctx.strokeStyle = '#1f2733'; cctx.lineWidth = 1;
+  for (let i = 0; i <= 3; i++) {
+    const y = Math.round(h - 2 - (h - 10) * i / 3) + .5;
+    cctx.beginPath(); cctx.moveTo(0, y); cctx.lineTo(w, y); cctx.stroke();
+  }
+  if (!hist || hist.length < 2) return;
   const series = [
-    {key:'infer', color:'#3fb950', scale: Math.max(...hist.map(d=>d.infer), 1)},
-    {key:'age',   color:'#d29922', scale: Math.max(...hist.map(d=>d.age), 0.5)},
-    {key:'fps',   color:'#58a6ff', scale: Math.max(...hist.map(d=>d.fps), 1)},
+    {key: 'infer', color: '#3fb950', scale: Math.max(10, ...hist.map(d => d.infer))},
+    {key: 'age', color: '#d29922', scale: Math.max(0.5, ...hist.map(d => d.age))},
+    {key: 'fps', color: '#58a6ff', scale: Math.max(5, ...hist.map(d => d.fps))},
   ];
-  for (const s of series){
-    cctx.strokeStyle = s.color; cctx.beginPath();
-    hist.forEach((d,i)=>{
-      const x = i/(hist.length-1)*w;
-      const y = h - Math.min(d[s.key]/s.scale, 1)*(h-6) - 3;
-      i ? cctx.lineTo(x,y) : cctx.moveTo(x,y);
+  cctx.lineWidth = 2;
+  for (const s of series) {
+    cctx.strokeStyle = s.color;
+    cctx.beginPath();
+    hist.forEach((d, i) => {
+      const x = i / (hist.length - 1) * w;
+      const y = h - 4 - Math.min(1, (d[s.key] || 0) / s.scale) * (h - 14);
+      i ? cctx.lineTo(x, y) : cctx.moveTo(x, y);
     });
     cctx.stroke();
   }
 }
 
-function fmt(v, unit){ return (v===null||v===undefined||isNaN(v)) ? '–' : v.toFixed(1)+unit; }
-function stat(arr){ 
-  if(!arr.length) return {avg:0,max:0};
-  return {avg: arr.reduce((a,b)=>a+b,0)/arr.length, max: Math.max(...arr)};
+/* ---------------- 状态面板 ---------------- */
+function renderState(stats) {
+  const st = stats.state || {};
+  lastStats = stats;
+  if (st.size && st.size[0]) $('cRes').innerHTML = '画面 <b>' + st.size[0] + '×' + st.size[1] + '</b>';
+  $('cFrame').innerHTML = '第 <b>' + (st.count ?? '—') + '</b> 帧';
+  $('cFps').innerHTML = '<b>' + num(stats.fps, 1) + '</b> fps';
+
+  const dot = $('dot');
+  dot.className = 'dot ' + (stats.ok ? 'ok' : 'bad');
+  $('conn').textContent = stats.ok ? '已连接' : ('断开：' + (stats.error || '未知'));
+  $('conn').style.color = stats.ok ? 'var(--mut)' : 'var(--red)';
+
+  // 步骤：电脑端阶段模型结果（下行帧预留槽）
+  const hand = st.hand || null;
+  if (hand && hand.cls !== undefined && STEP_NAMES[hand.cls]) {
+    $('stepName').textContent = STEP_NAMES[hand.cls];
+    $('stepSub').textContent = '阶段模型 置信度 ' + num(hand.conf, 3);
+  } else {
+    $('stepName').textContent = '—';
+    $('stepSub').textContent = '等待阶段识别…';
+  }
+
+  // 罗盘正反
+  const pill = $('pillCompass');
+  const cmp = st.compass;
+  if (cmp && cmp.label) {
+    const front = cmp.label === 'front';
+    pill.textContent = (front ? '罗盘 正面 ✓' : '罗盘 装反 ✗') + ' ' + num(cmp.ratio, 2);
+    pill.className = 'pill ' + (front ? 'good' : 'bad');
+  } else {
+    pill.textContent = '罗盘 —';
+    pill.className = 'pill';
+  }
+
+  // 零件列表
+  const boxes = st.boxes || [];
+  $('pillDet').textContent = boxes.length + ' 个零件';
+  const dets = $('dets');
+  dets.innerHTML = '';
+  for (const b of boxes) {
+    const cls = b[4], conf = b[5];
+    const d = document.createElement('div');
+    d.className = 'det';
+    d.innerHTML = '<i style="background:' + (COLORS[cls] || '#8b949e') + '"></i>' +
+                  (names[cls] || ('cls' + cls)) + ' <b>' + Number(conf).toFixed(2) + '</b>';
+    dets.appendChild(d);
+  }
+  if (!boxes.length) {
+    const d = document.createElement('div');
+    d.className = 'det';
+    d.innerHTML = '<span>画面里没有检测到零件</span>';
+    dets.appendChild(d);
+  }
+
+  $('mInfer').innerHTML = num(st.ms, 1) + '<em>ms</em>';
+  $('mAge').innerHTML = num(st.age, 2) + '<em>s</em>';
+  $('mFps').innerHTML = num(stats.fps, 1) + '<em>fps</em>';
+  $('mFetch').innerHTML = num(stats.fetch_ms, 1) + '<em>ms</em>';
+
+  drawChart(stats.history || []);
 }
 
-async function tick(){
+/* ---------------- 主循环 ---------------- */
+let ticking = false;
+async function tick() {
+  if (ticking) return;          // 上一轮还没回来就跳过，避免请求叠起来
+  ticking = true;
   try {
-    const t0 = performance.now();
-    const stats = await (await fetch('/stats', {cache:'no-store'})).json();
-    const rtt = performance.now() - t0;
-    const st = stats.state || {};
-    if (st.size && st.size[0]) imgSize = st.size;
-
-    // 画面
-    const blob = await (await fetch('/frame.jpg?t=' + Date.now(), {cache:'no-store'})).blob();
-    if (blob.size > 0){
-      const bmp = await createImageBitmap(blob);
-      if (cv.width !== bmp.width || cv.height !== bmp.height){
-        cv.width = bmp.width; cv.height = bmp.height;
+    const stats = await (await fetch('/stats', {cache: 'no-store'})).json();
+    if (stats.names && Object.keys(stats.names).length) names = stats.names;
+    renderState(stats);
+    if (!paused) {
+      const blob = await (await fetch('/frame.jpg?t=' + Date.now(), {cache: 'no-store'})).blob();
+      if (blob && blob.size > 0) {
+        if (lastBmp) lastBmp.close();
+        lastBmp = await createImageBitmap(blob);
+        drawFrame(lastBmp, stats.state || {});
       }
-      ctx.drawImage(bmp, 0, 0);
-      const sx = cv.width / bmp.width, sy = cv.height / bmp.height;
-      ctx.lineWidth = 2; ctx.font = '16px system-ui';
-      for (const b of (st.boxes||[])){
-        const [x1,y1,x2,y2,cls,conf] = b;
-        ctx.strokeStyle = '#3fb950';
-        ctx.strokeRect(x1*sx, y1*sy, (x2-x1)*sx, (y2-y1)*sy);
-        const label = '(' + cls + ') ' + Number(conf).toFixed(2);
-        const w = ctx.measureText(label).width + 8;
-        ctx.fillStyle='rgba(0,0,0,.6)';
-        ctx.fillRect(x1*sx, y1*sy-20, w, 20);
-        ctx.fillStyle='#3fb950';
-        ctx.fillText(label, x1*sx+4, y1*sy-5);
-      }
-      bmp.close();
     }
-
-    // 数字
-    el('infer').textContent = fmt(st.ms, ' ms');
-    el('age').textContent   = fmt(st.age, ' s');
-    el('fps').textContent   = fmt(stats.fps, ' fps');
-    el('fetch').textContent = fmt(stats.fetch_ms, ' ms');
-    el('count').textContent = (st.count ?? '–') + '（浏览器往返 ' + rtt.toFixed(1) + 'ms）';
-    const dets = (st.boxes||[]).length;
-    el('det').textContent = dets + ' 个';
-
-    const hist = stats.history || [];
-    const inferS = stat(hist.map(d=>d.infer));
-    const ageS   = stat(hist.map(d=>d.age));
-    const fpsS   = stat(hist.map(d=>d.fps));
-    el('inferStat').textContent = '均 ' + inferS.avg.toFixed(1) + ' / 峰 ' + inferS.max.toFixed(1) + ' ms';
-    el('ageStat').textContent   = '均 ' + ageS.avg.toFixed(2) + ' / 峰 ' + ageS.max.toFixed(2) + ' s';
-    el('fpsStat').textContent   = '均 ' + fpsS.avg.toFixed(1) + ' / 峰 ' + fpsS.max.toFixed(1) + ' fps';
-    el('inferBar').style.width = Math.min(inferS.max/100*100, 100) + '%';
-    el('ageBar').style.width   = Math.min(ageS.max/2*100, 100) + '%';
-    el('fpsBar').style.width   = Math.min(fpsS.max/30*100, 100) + '%';
-    drawChart(hist);
-
-    el('link').textContent = stats.ok ? '已连接' : ('断开：' + (stats.error||''));
-    el('link').className = 'tag ' + (stats.ok ? 'ok' : 'bad');
-    el('src').textContent = '上游 ' + (st.size ? st.size[0]+'×'+st.size[1] : '—') +
-                            '，第 ' + (st.count ?? 0) + ' 帧';
-    el('peak').textContent = '采样 ' + (stats.samples ?? 0) + ' 次';
   } catch (e) {
-    el('link').textContent = '出错：' + e.message;
-    el('link').className = 'tag bad';
+    $('dot').className = 'dot bad';
+    $('conn').textContent = '出错：' + e.message;
+  } finally {
+    ticking = false;
   }
 }
-document.getElementById('save').addEventListener('click', async () => {
-  const label = encodeURIComponent(document.getElementById('label').value.trim());
-  const msg = document.getElementById('saveMsg');
+
+/* ---------------- 交互 ---------------- */
+function togglePause() {
+  paused = !paused;
+  $('btnPause').textContent = paused ? '▶ 继续' : '⏸ 暂停';
+  $('btnPause').classList.toggle('on', paused);
+  $('bPause').hidden = !paused;
+  $('bLive').style.opacity = paused ? '.35' : '1';
+}
+
+function toggleBoxes() {
+  showBoxes = !showBoxes;
+  $('btnBoxes').classList.toggle('on', showBoxes);
+  if (lastBmp && !paused) drawFrame(lastBmp, (lastStats && lastStats.state) || {});
+}
+
+async function save(label) {
+  const msg = $('saveMsg');
+  const clean = (label || '').trim();
   msg.textContent = '保存中…';
   try {
-    const res = await (await fetch('/save' + (label ? ('?label=' + label) : ''),
+    const res = await (await fetch('/save' + (clean ? ('?label=' + encodeURIComponent(clean)) : ''),
                                    {method: 'POST'})).json();
-    msg.textContent = res.ok ? ('已保存：' + res.path + '（' + res.bytes + ' 字节，无画框）')
-                             : ('失败：' + (res.error || '未知错误'));
+    if (res.ok) {
+      msg.textContent = '已保存：' + res.path;
+      toast('已保存 ' + res.path.split('/').pop());
+    } else {
+      msg.textContent = '失败：' + (res.error || '未知错误');
+      toast('保存失败：' + (res.error || ''), true);
+    }
   } catch (e) {
     msg.textContent = '失败：' + e.message;
+    toast('保存失败：' + e.message, true);
   }
+}
+
+$('btnPause').addEventListener('click', togglePause);
+$('btnBoxes').addEventListener('click', toggleBoxes);
+$('btnSave').addEventListener('click', () => save($('label').value));
+$('btnFull').addEventListener('click', () => {
+  const el = document.querySelector('.stage');
+  if (document.fullscreenElement) document.exitFullscreen();
+  else el.requestFullscreen && el.requestFullscreen();
+});
+for (const b of document.querySelectorAll('#chips .chipBtn')) {
+  b.addEventListener('click', () => save(b.dataset.label));
+}
+document.addEventListener('keydown', (e) => {
+  if (e.target && /INPUT|TEXTAREA/.test(e.target.tagName)) return;
+  if (e.code === 'Space') { e.preventDefault(); togglePause(); }
+  else if (e.key === 'b' || e.key === 'B') toggleBoxes();
+  else if (e.key === 'f' || e.key === 'F') $('btnFull').click();
+  else if (e.key === 's' || e.key === 'S') $('btnSave').click();
 });
 
-setInterval(tick, 300);   /* 原来 120ms(≈8Hz) 太重：页面 + 拉取 + 画图，
-                              Firefox 能吃掉 1.5 个核，把桌面拖到出现
-                              "your system is too slow" 然后整机假死 */
+setInterval(tick, 300);   /* 300ms 一档：再快会把 Firefox 拖到占满一两个核 */
 tick();
 </script></body></html>
 """
