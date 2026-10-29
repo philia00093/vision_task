@@ -104,6 +104,18 @@ def draw(canvas, info: dict, font_big=None, font_small=None) -> None:
         cv2.putText(canvas, footer, (px + 12, py + ph - 12), cv2.FONT_HERSHEY_SIMPLEX,
                     0.5, DIM, 1, cv2.LINE_AA)
 
+    # ---------------- 左侧：完整性徽章 ----------------
+    verdict = info.get("verdict")
+    if verdict:
+        vx0, vy0 = vx + 12, vy + vh - 54
+        tw = 0
+        from edge.drawing import _measure_label
+        tw = _measure_label(f"完整性 {verdict}", font_big)[0]
+        cv2.rectangle(canvas, (vx0 - 4, vy0 - 4), (vx0 + tw + 8, vy0 + 40), PANEL, -1)
+        cv2.rectangle(canvas, (vx0 - 4, vy0 - 4), (vx0 + tw + 8, vy0 + 40), CYAN,
+                      1, cv2.LINE_AA)
+        _chip(canvas, f"完整性 {verdict}", vx0 + 2, vy0, WHITE, font_big, bg=PANEL)
+
     # ---------------- 底部条 ----------------
     cv2.rectangle(canvas, (bx, by), (bx + bw, by + bh), PANEL, -1)
     cv2.rectangle(canvas, (bx, by), (bx + bw, by + bh), LINE, 1, cv2.LINE_AA)

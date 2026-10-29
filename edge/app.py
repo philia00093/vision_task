@@ -568,6 +568,7 @@ def main():
                 hud_step = "待识别"
                 hud_done = 0
                 hud_btn_state, hud_btn_text, hud_ratio = "idle", "", 0.0
+                hud_verdict = None
                 submit_seq = 0                     # 这一帧在电脑端的帧号（没提交就是 0）
                 if detect and tracker_parts is not None:
                     # 两种节流：按帧数（--yolo-interval）或按时间（--infer-fps）。
@@ -1130,7 +1131,7 @@ def main():
                     if side_result is not None:
                         hud_rows.append(("罗盘", "正面" if side_result[0] == "front" else "装反"))
                     if (area_check is not None and area_check.judged > 0 and area_visible):
-                        hud_rows.append(("完整性", "合格" if area_check.ok else "不合格"))
+                        hud_verdict = "合格" if area_check.ok else "不合格"
                     if screw is not None and screw.state != "idle":
                         hud_rows.append(("圈数",
                                          f"{screw.turns:.2f}/{screw.min_turns:g}"))
@@ -1219,7 +1220,7 @@ def main():
                             and tracker_parts.runner.remote is not None else 0.0)
                     hud_info = {"rows": hud_rows, "step": hud_step, "done": hud_done,
                                 "btn_state": hud_btn_state, "btn_text": hud_btn_text,
-                                "ratio": hud_ratio,
+                                "ratio": hud_ratio, "verdict": hud_verdict,
                                 "footer": f"{fps_now:.0f} fps   net {_rtt:.0f} ms"}
                     fb_screen.show(annotate, area=lay["video"],
                                    overlay=lambda canvas, _i=hud_info: hud.draw(
