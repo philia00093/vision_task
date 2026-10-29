@@ -375,15 +375,16 @@ def find_part(image, box, search: float = DEFAULT_SEARCH, min_side: int = 8,
 #   · 正面：金属毂，罗盘框里红色像素几乎为 0
 # 所以判据不是"红多红少"，而是"**红色是不是一个环**"：中间有孔、角度连贯、环带结实。
 # 用 HSV 的相对条件（色相 + 饱和度下限），灯泡亮一点、换个位置都还成立。
-COMPASS_RED_S_MIN = 60          # 红色饱和度下限：金属反光饱和度低，不会算成红
+COMPASS_RED_S_MIN = 90          # 红色饱和度下限：正面的毂心红斑 S≈71，反面的红圈 S≈110+
 COMPASS_RED_V_MIN = 45          # 亮度下限：纯黑阴影不算
 COMPASS_RED_WINDOW = 0.55       # 只在罗盘中心 55% 半径内找红（框里别的红东西不算）
-COMPASS_RED_AREA_MIN = 0.0008   # 红色至少占罗盘框面积 0.08%（零星反光点不算）
+COMPASS_RED_AREA_MIN = 0.0015   # 红色至少占罗盘框面积 0.15%
+COMPASS_RING_MIN_RADIUS = 0.03  # 红环外径至少是罗盘框半径的 3%（只为挡住零星噪点）
 COMPASS_RING_MIN_COVER = 0.65   # 36 个角度扇区里至少 65% 有红色 → 是个圈，不是一块
 COMPASS_RING_MIN_FILL = 0.45    # 圆环带里红色的填充率 → 圈是实的，不是一圈零星点
 COMPASS_RING_MIN_HOLE = 0.10    # 内径/外径下限 → 中间有孔（实心红饼也不算环，但极少见）
 COMPASS_RING_MAX_OFF = 0.40     # 环心离罗盘框中心的最大偏移（按半径归一）
-COMPASS_RING_SCORE = 0.42       # 环状得分 = 角度连贯 × 环带填充，≥ 它判反面
+COMPASS_RING_SCORE = 0.50       # 环状得分 = 角度连贯 × 环带填充，≥ 它判反面
 
 
 def red_mask(crop):
@@ -407,6 +408,9 @@ def compass_side(image, box, score_threshold: float = COMPASS_RING_SCORE):
     · 角度连贯：36 个扇区里 ≥ 65% 有红色 —— 一圈才是环，一块红色过不了
     · 环带结实：圆环带里红色填充率 ≥ 0.45 —— 反光碎点过不了
     · 中间有孔：内径/外径 ≥ 0.10 —— 红色围着中心，不是偏一边
+
+    另外红环得够大：外径 ≥ 罗盘框半径的 10%、红色面积 ≥ 1%（正面的毂心有
+    一小块红斑，只有 4% 半径、0.1% 面积，靠这两条挡掉）。
 
     三条都满足 → ("back", 得分)；否则 → ("front", 得分)。
     得分 = 角度连贯 × 环带填充（0~1），现场反面的典型值 0.6~0.85，正面 0。
@@ -450,5 +454,6 @@ def compass_side(image, box, score_threshold: float = COMPASS_RING_SCORE):
     score = cover * fill
     ring = (cover >= COMPASS_RING_MIN_COVER and fill >= COMPASS_RING_MIN_FILL
             and hole >= COMPASS_RING_MIN_HOLE and off <= COMPASS_RING_MAX_OFF
+            and outer / radius >= COMPASS_RING_MIN_RADIUS
             and score >= score_threshold)
     return ("back" if ring else "front"), float(score)
