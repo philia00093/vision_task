@@ -370,49 +370,85 @@ def find_part(image, box, search: float = DEFAULT_SEARCH, min_side: int = 8,
 # ============================================================================
 # 罗盘正反检测
 # ============================================================================
-# 实测（正/反各 3 张，同一位置同光照）：**中心毂里的"黑色区域"占比**差异最大
-#   正面（凹坑）  0.431 / 0.434 / 0.434
-#   反面（凸台）  0.301 / 0.302 / 0.292
-# 组间差 0.13，组内波动 ±0.01 —— 阈值 0.37 分得很干净。
-# 用"占比"而不是绝对亮度：灯泡亮一点、换个位置都只影响整体，占比基本不变。
-COMPASS_SIDE_RATIO = 0.37
+# **反面才有环状红色区域，正面没有**（现场实测）：
+#   · 反面：中心毂周围一圈红色胶圈 → 36 个角度扇区全都有红色，圆环带填充率 0.5~0.9
+#   · 正面：金属毂，罗盘框里红色像素几乎为 0
+# 所以判据不是"红多红少"，而是"**红色是不是一个环**"：中间有孔、角度连贯、环带结实。
+# 用 HSV 的相对条件（色相 + 饱和度下限），灯泡亮一点、换个位置都还成立。
+COMPASS_RED_S_MIN = 60          # 红色饱和度下限：金属反光饱和度低，不会算成红
+COMPASS_RED_V_MIN = 45          # 亮度下限：纯黑阴影不算
+COMPASS_RED_WINDOW = 0.55       # 只在罗盘中心 55% 半径内找红（框里别的红东西不算）
+COMPASS_RED_AREA_MIN = 0.0008   # 红色至少占罗盘框面积 0.08%（零星反光点不算）
+COMPASS_RING_MIN_COVER = 0.65   # 36 个角度扇区里至少 65% 有红色 → 是个圈，不是一块
+COMPASS_RING_MIN_FILL = 0.45    # 圆环带里红色的填充率 → 圈是实的，不是一圈零星点
+COMPASS_RING_MIN_HOLE = 0.10    # 内径/外径下限 → 中间有孔（实心红饼也不算环，但极少见）
+COMPASS_RING_MAX_OFF = 0.40     # 环心离罗盘框中心的最大偏移（按半径归一）
+COMPASS_RING_SCORE = 0.42       # 环状得分 = 角度连贯 × 环带填充，≥ 它判反面
 
 
-def compass_side(image, box, black_ratio_threshold: float = COMPASS_SIDE_RATIO):
-    """判断罗盘是正面朝上还是反面朝上。
+def red_mask(crop):
+    """HSV 红色掩膜（红色跨 0°/180°，两段都算）。"""
+    hsv = cv2.cvtColor(crop, cv2.COLOR_BGR2HSV)
+    hue = hsv[:, :, 0]
+    sat = hsv[:, :, 1]
+    val = hsv[:, :, 2]
+    mask = (((hue <= 12) | (hue >= 168))
+            & (sat >= COMPASS_RED_S_MIN) & (val >= COMPASS_RED_V_MIN)).astype(np.uint8)
+    mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
+    return cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8))
 
-    只看**中心毂里的黑色区域占比**：
-    · 正面：毂是凹进去的深坑 → 黑区大（约 0.43）
-    · 反面：毂是凸台、中间黑孔小 → 黑区小（约 0.30）
-    Otsu 自动切阈值，所以不挑曝光；用"占比"而不是亮度绝对值，换位置也不受影响。
 
-    **只在罗盘框外扩一小块上算**：之前对整幅 1280×960 建坐标网格，
-    树莓派上直接掉到 5 fps。
+def compass_side(image, box, score_threshold: float = COMPASS_RING_SCORE):
+    """判断罗盘正反：**红色呈环状 = 反面**，没有红环 = 正面。
 
-    返回 (label, ratio)：label = "front" / "back" / None
+    在罗盘框中心 55% 半径范围里取红色像素，对它们做最小外接圆，得到红环的
+    外径 r 和内径（5% 分位数距离），再看三件事：
+
+    · 角度连贯：36 个扇区里 ≥ 65% 有红色 —— 一圈才是环，一块红色过不了
+    · 环带结实：圆环带里红色填充率 ≥ 0.45 —— 反光碎点过不了
+    · 中间有孔：内径/外径 ≥ 0.10 —— 红色围着中心，不是偏一边
+
+    三条都满足 → ("back", 得分)；否则 → ("front", 得分)。
+    得分 = 角度连贯 × 环带填充（0~1），现场反面的典型值 0.6~0.85，正面 0。
+
+    只在小裁剪图上算（罗盘框大小），单帧不到 1 ms，树莓派也扛得住。
     """
     if image is None or box is None:
         return None, 0.0
-    x1, y1, x2, y2 = (float(v) for v in box)
-    size = max(x2 - x1, y2 - y1)
-    if size < 40:
+    x1, y1, x2, y2 = (int(round(float(v))) for v in box)
+    x1, y1 = max(0, x1), max(0, y1)
+    x2, y2 = min(image.shape[1], x2), min(image.shape[0], y2)
+    if x2 - x1 < 40 or y2 - y1 < 40:
         return None, 0.0
-    half = int(size * 0.60)                     # 只取中心 60% 的方框
-    cx, cy = int((x1 + x2) * 0.5), int((y1 + y2) * 0.5)
-    X1, Y1 = max(0, cx - half), max(0, cy - half)
-    X2, Y2 = min(image.shape[1], cx + half), min(image.shape[0], cy + half)
-    crop = image[Y1:Y2, X1:X2]
-    if crop.size == 0:
-        return None, 0.0
-    gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY).astype(np.float32) \
-        if crop.ndim == 3 else crop.astype(np.float32)
-    h, w = gray.shape
-    yy, xx = np.mgrid[0:h, 0:w]                 # 小图（约 200×200），开销可以忽略
-    hub = np.hypot(xx - (cx - X1), yy - (cy - Y1)) <= size * 0.16
-    values = gray[hub]
-    if values.size < 60:
-        return None, 0.0
-    sample = np.clip(values, 0, 255).astype(np.uint8).reshape(-1, 1)
-    threshold, _ = cv2.threshold(sample, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
-    black_ratio = float((values < threshold).mean())
-    return ("front" if black_ratio >= black_ratio_threshold else "back"), black_ratio
+    crop = image[y1:y2, x1:x2]
+    mask = red_mask(crop)
+    height, width = mask.shape[:2]
+    radius = min(width, height) * 0.5
+    center_x, center_y = width * 0.5, height * 0.5
+
+    ys, xs = np.nonzero(mask)
+    if xs.size < 24:
+        return "front", 0.0                       # 红色太少：正面（或没看见红圈）
+    dist = np.hypot(xs - center_x, ys - center_y)
+    near = dist <= radius * COMPASS_RED_WINDOW
+    xs, ys = xs[near], ys[near]
+    if xs.size < 24 or xs.size < COMPASS_RED_AREA_MIN * width * height:
+        return "front", 0.0                       # 只有框边上零星红点：别的东西
+    (ring_x, ring_y), outer = cv2.minEnclosingCircle(
+        np.column_stack([xs, ys]).astype(np.float32))
+    if outer < 3:
+        return "front", 0.0
+    off = float(np.hypot(ring_x - center_x, ring_y - center_y) / radius)
+    span = np.hypot(xs - ring_x, ys - ring_y)
+    inner = float(np.quantile(span, 0.05))
+    angles = (np.degrees(np.arctan2(ys - ring_y, xs - ring_x)) + 360.0) % 360.0
+    sector, _ = np.histogram(angles, bins=36, range=(0.0, 360.0))
+    cover = float((sector > 0).mean())
+    annulus = float(np.pi * max(outer * outer - inner * inner, 1.0))
+    fill = float(min(1.0, xs.size / annulus))
+    hole = inner / outer
+    score = cover * fill
+    ring = (cover >= COMPASS_RING_MIN_COVER and fill >= COMPASS_RING_MIN_FILL
+            and hole >= COMPASS_RING_MIN_HOLE and off <= COMPASS_RING_MAX_OFF
+            and score >= score_threshold)
+    return ("back" if ring else "front"), float(score)

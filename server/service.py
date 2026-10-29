@@ -316,8 +316,8 @@ class Handler(BaseHTTPRequestHandler):
                         if len(boxes) < 4:          # 还有空槽就塞进检测槽（cls=4）
                             boxes = list(boxes) + [[*hand_box, 4, float(hand["conf"])]]
                         # 四个槽都被零件占了也没关系：手框走尾部 6 字节回传
-            # 罗盘正反（电脑端算，树莓派只负责显示）：中心毂黑区占比，正面 ≈0.43 / 反面 ≈0.30。
-            # 只在小裁剪图上做 Otsu，单帧 0.5 ms，不占推理时间。
+            # 罗盘正反（电脑端算，树莓派只负责显示）：反面有环状红色区域，
+            # 看红环的角度连贯和环带填充，正面红色像素为 0。单帧不到 1 ms。
             compass = None
             try:
                 names = STATE.get("names") or {}

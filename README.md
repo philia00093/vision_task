@@ -61,7 +61,7 @@ bash deploy/run_all.sh --stop    # 全停
 | 帧↔框对齐 | 屏幕上放的是 22 帧前的画面（播放缓冲），框就取**那一帧自己的结果**（按上行 seq）；没结果时才用卡尔曼预测，且限制离上一帧实测位置 1.2 个框对角线以内 | `edge/detection.py` `history`、`edge/parts.py` `frame_detections()` |
 | 独立发送进程 | JPEG 编码 + HTTP 收发都在子进程（共享内存传帧），主循环不再和它抢 GIL；识别帧 14 → 25 帧/秒 | `edge/sender_proc.py` |
 | 红点偏心计圈 | 杆子上贴红点，点绕轴心的角度逐帧解缠累加 → 圈数；轴心取装配区里 base 框心 | `edge/rod_dot.py` |
-| 罗盘正反 | 中心毂黑区占比（正 ≈0.42 / 反 ≈0.30），Otsu 自动阈值，只在中心 60% 裁剪上算 | `edge/defects.py` `compass_side()` |
+| 罗盘正反 | **反面有环状红色区域**：HSV 红掩膜 → 最小外接圆 → 角度连贯 ≥65%、环带填充 ≥0.45、中间有孔；正面红色像素为 0 | `edge/defects.py` `compass_side()` |
 | 阶段识别 | 电脑端阶段模型（step_0..3/complete）每 10 帧一次，结果走下行帧预留槽；零件组合规则兜底 | `server/service.py` `--stage-every`、`edge/stage_parts.py` |
 | 装配区不追踪 | 进了装配区的零件不建轨迹、不画框（放进去就装好了） | `edge/parts.py` `exclude_rect` |
 | 料盘状态机 | 暗色掩膜 + 形状判据锁两个盘；手遮物料区 → "装配中"，遮挡解除累计步数 | `edge/zones.py`、`edge/zone_tracker.py` |

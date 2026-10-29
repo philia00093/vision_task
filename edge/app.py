@@ -447,6 +447,8 @@ def main():
     side_ng_streak = 0          # 罗盘当前连续装反帧数
     area_ng_max = 0             # 本次会话里最长的一段连续不合格
     side_ng_max = 0             # 本次会话里最长的一段连续装反
+    side_log_at = 0.0           # 上次打印罗盘环状得分的时间
+    side_log_label = None       # 上次打印的判定（变化时立刻打）
     overall_verdict = None      # 总判定结果（点"判定"按钮后才有值）
     recording = False           # 电脑端是否正在录像
     force_initial_until = 0.0   # 重置后这几秒内强制按 step0 处理（让完整性重新测）
@@ -735,6 +737,11 @@ def main():
                             side_result = (label, ratio)
                             side_ng_streak = side_ng_streak + 1 if label != "front" else 0
                             side_ng_max = max(side_ng_max, side_ng_streak)
+                            now_s = time.time()
+                            if label != side_log_label or now_s - side_log_at >= 2.0:
+                                side_log_at, side_log_label = now_s, label
+                                print(f"[罗盘] {'正面' if label == 'front' else '反面'}"
+                                      f"（环状得分 {ratio:.2f}）", flush=True)
 
                 # ---- 触摸按钮 + 支撑杆计转（本机逻辑，不走网络）----
                     if touch is not None and screw is not None:
