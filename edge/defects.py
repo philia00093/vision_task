@@ -103,7 +103,7 @@ class AreaChecker:
         self.ratio = 0.0
         self.ok = True
         self.pending = 0              # 连续几次和新结论一致（迟滞用）
-        self.confirm = 10             # 结论要连续这么多帧才翻（噪声不会再让灯闪）
+        self.confirm = 15             # 结论要连续这么多帧才翻（噪声不会再让灯闪）
         self.judged = 0
         self.failed = 0
         self._calib_buf: list[float] = []

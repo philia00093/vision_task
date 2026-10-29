@@ -804,17 +804,17 @@ def main():
                         bx1, by1, bx2, by2 = target["box"]
                         box_crop = ((bx1 - ox) / last_scale, (by1 - oy) / last_scale,
                                     (bx2 - ox) / last_scale, (by2 - oy) / last_scale)
-                        # 搜索窗尺寸**锁死**在第一次量到的那一帧：检测框大小每帧抖几像素，
-                        # 会让 find_part 落在不同的轮廓上（实测面积在 17800/19200 两档之间跳）
+                        # 量面积的窗口**完全锁死**：中心和尺寸都用第一次标定时的，
+                        # 不再跟着检测框走（框每帧抖 1~2px，Otsu 阈值就跟着变，读数漂）
                         if getattr(area_check, "size", None) is None:
                             area_check.size = (box_crop[2] - box_crop[0],
                                                box_crop[3] - box_crop[1])
-                        else:
-                            bw_, bh_ = area_check.size
-                            ccx = (box_crop[0] + box_crop[2]) * 0.5
-                            ccy = (box_crop[1] + box_crop[3]) * 0.5
-                            box_crop = (ccx - bw_ / 2, ccy - bh_ / 2,
-                                        ccx + bw_ / 2, ccy + bh_ / 2)
+                            area_check.roi_center = ((box_crop[0] + box_crop[2]) * 0.5,
+                                                     (box_crop[1] + box_crop[3]) * 0.5)
+                        bw_, bh_ = area_check.size
+                        ccx, ccy = area_check.roi_center
+                        box_crop = (ccx - bw_ / 2, ccy - bh_ / 2,
+                                    ccx + bw_ / 2, ccy + bh_ / 2)
                         # 检测框只当"搜索窗"，边框和面积都由偏导找出来的零件轮廓决定
                         # （实测框抖 ±5px，轮廓面积只变 0.46%；直接拿框裁会变 7%）
                         part = None

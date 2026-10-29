@@ -208,7 +208,7 @@ DETECT_ARGUMENTS = (
                                     "（相对画面宽高，默认 10%%）")),
     (("--part-tol",), dict(type=float, default=0.05,
                            help="面积容差：相对基准超过这个比例判不合格（默认 4%%）")),
-    (("--part-window",), dict(type=int, default=8,
+    (("--part-window",), dict(type=int, default=15,
                               help="面积取最近多少次的中位数（滤掉单帧离群值）")),
     (("--part-calib",), dict(type=int, default=10,
                              help="开机先量多少帧当基准面积")),
