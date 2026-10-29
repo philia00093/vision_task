@@ -449,6 +449,7 @@ def main():
     side_ng_max = 0             # 本次会话里最长的一段连续装反
     overall_verdict = None      # 总判定结果（点"判定"按钮后才有值）
     recording = False           # 电脑端是否正在录像
+    force_initial_until = 0.0   # 重置后这几秒内强制按 step0 处理（让完整性重新测）
     # ---- 接收缓冲的"一次性预充" ----
     # 启动阶段先攒够 --preroll 帧（约 0.1~0.3 秒）再开始出图，避免开局抖动/空跳；
     # 攒够之后这个判断就永久关掉，不再影响后续显示。
@@ -578,6 +579,8 @@ def main():
                         stage_num = int(_lab[4:])
                 if stage_num < 0:
                     stage_num = assembled_step
+                if time.time() < force_initial_until:
+                    stage_num = 0          # 刚点过"重置"：按初始状态处理
                 hud_rows = []
                 hud_step = "待识别"
                 hud_done = 0
@@ -719,6 +722,8 @@ def main():
                         jx2, jy2 = jx1 + jw_, jy1 + jh_
                         vx_r, vy_r, vw_r, vh_r = _lay["button_record"]
                         vx_r2, vy_r2 = vx_r + vw_r, vy_r + vh_r
+                        ax_r, ay_r, aw_r, ah_r = _lay["button_reset_all"]
+                        ax_r2, ay_r2 = ax_r + aw_r, ay_r + ah_r
                         screw_rect = (bx1, by1, bx2, by2)  # 兼容旧变量
                         for tx, ty, pressed in touch.poll():
                             if not pressed:
@@ -739,6 +744,25 @@ def main():
                                         rod_dot.reset()
                                     print("[螺丝] 开始装配：统计圈数，目标 ≥ "
                                           f"{screw.min_turns:g} 圈", flush=True)
+                                continue
+                            if ax_r <= tx <= ax_r2 and ay_r <= ty <= ay_r2:
+                                # 一键回到初始状态
+                                assembled_step = 0
+                                stage_history.clear()
+                                stage_result = None
+                                side_result = None
+                                overall_verdict = None
+                                area_ng_streak = side_ng_streak = 0
+                                area_ng_max = side_ng_max = 0
+                                if area_check is not None:
+                                    area_check.reset_calibration()
+                                if screw is not None:
+                                    screw.reset()
+                                if rod_dot is not None:
+                                    rod_dot.reset()
+                                force_initial_until = time.time() + 4.0
+                                print("[重置] 已回到初始状态（步骤 0、重新标定完整性、"
+                                      "计圈清零）", flush=True)
                                 continue
                             if vx_r <= tx <= vx_r2 and vy_r <= ty <= vy_r2:
                                 recording = not recording
@@ -1403,6 +1427,7 @@ def main():
                                 "judge_rect": lay["button_judge"],
                                 "record_rect": lay["button_record"],
                                 "recording": recording,
+                                "reset_all_rect": lay["button_reset_all"],
                                 "footer": f"{fps_now:.0f} fps   net {_rtt:.0f} ms"}
                     fb_screen.show(annotate, area=lay["video"], bg=hud.BG,
                                    overlay=lambda canvas, _i=hud_info: hud.draw(
