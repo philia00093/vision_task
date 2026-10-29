@@ -49,13 +49,18 @@ def layout(width: int, height: int) -> dict:
     video = (left, top, video_w, video_h)
     panel = (left + video_w + gap, top, panel_w, video_h)
     bottom = (left, top + video_h + gap, width - left * 2, bottom_h)
-    button_w, button_h = 236, 60
-    button = (bottom[0] + bottom[2] - button_w - 10,
-              bottom[1] + (bottom[3] - button_h) // 2, button_w, button_h)
-    reset_w = 108
-    button_reset = (button[0] - reset_w - 8, button[1], reset_w, button_h)
+    button_h = 58
+    # 从右往左排：结束结算 / 重置标定 / 开始装配
+    finish_w, reset_w, start_w = 128, 106, 128
+    x_right = bottom[0] + bottom[2] - 8
+    y_btn = bottom[1] + (bottom[3] - button_h) // 2
+    button_finish = (x_right - finish_w, y_btn, finish_w, button_h)
+    button_reset = (button_finish[0] - reset_w - 8, y_btn, reset_w, button_h)
+    button_start = (button_reset[0] - start_w - 8, y_btn, start_w, button_h)
+    button = button_start
     return {"video": video, "panel": panel, "bottom": bottom,
-            "button": button, "button_reset": button_reset}
+            "button": button, "button_reset": button_reset,
+            "button_start": button_start, "button_finish": button_finish}
 
 
 def _chip(canvas, text, x, y, color, font, right=False, pad=8, bg=None):
@@ -120,7 +125,7 @@ def draw(canvas, info: dict, font_big=None, font_small=None) -> None:
         from edge.drawing import _measure_label as _ml
         text = f"完整性 {verdict}"
         tw = _ml(text, font_small)[0]
-        vx0, vy0 = bx + 418, by + 26
+        vx0, vy0 = bx + 356, by + 26
         cv2.rectangle(canvas, (vx0 - 6, vy0 - 4), (vx0 + tw + 6, vy0 + 34),
                       PANEL, -1)
         cv2.rectangle(canvas, (vx0 - 6, vy0 - 4), (vx0 + tw + 6, vy0 + 34),
@@ -130,7 +135,7 @@ def draw(canvas, info: dict, font_big=None, font_small=None) -> None:
           font_big, bg=PANEL)
     done = int(info.get("done", 0))
     for index in range(4):
-        cx_ = bx + 300 + index * 34
+        cx_ = bx + 252 + index * 26
         cy_ = by + bh // 2 + 6
         if index < done:
             cv2.circle(canvas, (cx_, cy_), 8, CYAN, 2, cv2.LINE_AA)
@@ -142,31 +147,21 @@ def draw(canvas, info: dict, font_big=None, font_small=None) -> None:
         cv2.putText(canvas, str(index), (cx_ - 3, cy_ - 13), cv2.FONT_HERSHEY_SIMPLEX,
                     0.42, DIM, 1, cv2.LINE_AA)
 
-    # ---------------- 按钮 ----------------
-    x, y, w, h = btn
-    state = info.get("btn_state", "idle")
-    active = state != "idle"
-    cv2.rectangle(canvas, (x, y), (x + w, y + h), PANEL, -1)
-    cv2.rectangle(canvas, (x, y), (x + w, y + h), CYAN if active else LINE,
-                  2 if active else 1, cv2.LINE_AA)
-    # 文字居中：先量宽度再画
-    from edge.drawing import _measure_label
-    text = info.get("btn_text", "")
-    text_w = _measure_label(text, font_small)[0]
-    _chip(canvas, text, x + (w + text_w) // 2, y + (h - 30) // 2,
-          WHITE if active else DIM, font_small, right=True, bg=PANEL)
-    # 重置标定按钮
-    rx, ry, rw, rh = info.get("reset_rect") or (0, 0, 0, 0)
-    if rw > 0:
-        cv2.rectangle(canvas, (rx, ry), (rx + rw, ry + rh), PANEL, -1)
-        cv2.rectangle(canvas, (rx, ry), (rx + rw, ry + rh), LINE, 1, cv2.LINE_AA)
-        from edge.drawing import _measure_label as _ml2
-        label = "重置标定"
+    # ---------------- 底部三个按钮 ----------------
+    from edge.drawing import _measure_label as _ml2
+
+    def _small_button(rect, label, active):
+        x0, y0, w0, h0 = rect
+        if w0 <= 0:
+            return
+        cv2.rectangle(canvas, (x0, y0), (x0 + w0, y0 + h0), PANEL, -1)
+        cv2.rectangle(canvas, (x0, y0), (x0 + w0, y0 + h0),
+                      CYAN if active else LINE, 2 if active else 1, cv2.LINE_AA)
         lw = _ml2(label, font_small)[0]
-        _chip(canvas, label, rx + (rw + lw) // 2, ry + (rh - 30) // 2, DIM,
-              font_small, right=True, bg=PANEL)
-    ratio = float(info.get("ratio", 0.0))
-    if active and ratio > 0:
-        cv2.rectangle(canvas, (x + 10, y + h - 8), (x + w - 10, y + h - 4), (40, 46, 56), -1)
-        cv2.rectangle(canvas, (x + 10, y + h - 8),
-                      (x + 10 + int((w - 20) * min(ratio, 1.0)), y + h - 4), CYAN, -1)
+        _chip(canvas, label, x0 + (w0 + lw) // 2, y0 + (h0 - 30) // 2,
+              WHITE if active else DIM, font_small, right=True, bg=PANEL)
+
+    running = info.get("btn_state") == "running"
+    _small_button(info.get("start_rect"), "装配中" if running else "开始装配", not running)
+    _small_button(info.get("reset_rect"), "重置标定", True)
+    _small_button(info.get("finish_rect"), "结束结算", running)

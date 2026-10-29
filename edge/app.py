@@ -682,7 +682,11 @@ def main():
                         bx2, by2 = bx1 + bw_, by1 + bh_
                         rx1, ry1, rw_, rh_ = _lay["button_reset"]
                         rx2, ry2 = rx1 + rw_, ry1 + rh_
-                        screw_rect = (bx1, by1, bx2, by2)
+                        sx1, sy1, sw_, sh_ = _lay["button_start"]
+                        sx2, sy2 = sx1 + sw_, sy1 + sh_
+                        fx1, fy1, fw_, fh_ = _lay["button_finish"]
+                        fx2, fy2 = fx1 + fw_, fy1 + fh_
+                        screw_rect = (bx1, by1, bx2, by2)  # 兼容旧变量
                         for tx, ty, pressed in touch.poll():
                             if not pressed:
                                 continue
@@ -692,18 +696,20 @@ def main():
                                     print("[缺陷] 手动重置标定：接下来 10 帧重新取基准",
                                           flush=True)
                                 continue
-                            if bx1 <= tx <= bx2 and by1 <= ty <= by2:
-                                if screw.running:
-                                    # 第二次按：装配完成，立刻结算
-                                    screw.finish()
-                                    print(f"[螺丝] 按下结束：{screw.describe()}", flush=True)
-                                else:
+                            if sx1 <= tx <= sx2 and sy1 <= ty <= sy2:
+                                if not screw.running:
                                     screw.start()
                                     if rod_dot is not None:
                                         rod_dot.reset()
-                                    screw_roi_lock = None       # 本次会话的固定 ROI
-                                    print("[螺丝] 开始装配支撑杆：统计圈数，目标 ≥ "
+                                    print("[螺丝] 开始装配：统计圈数，目标 ≥ "
                                           f"{screw.min_turns:g} 圈", flush=True)
+                                continue
+                            if fx1 <= tx <= fx2 and fy1 <= ty <= fy2:
+                                if screw.running:
+                                    screw.finish()
+                                    print(f"[螺丝] 结束结算：{screw.describe()}",
+                                          flush=True)
+                                continue
                     # 把"盘心/杆心"喂给计转（只在装配区里找；region 可能还没算，自己取一次）
                 if screw is not None:
                     screw.pivot = screw.rod_point = None
@@ -1294,6 +1300,8 @@ def main():
                                 "btn_state": hud_btn_state, "btn_text": hud_btn_text,
                                 "ratio": hud_ratio, "verdict": hud_verdict,
                                 "reset_rect": lay["button_reset"],
+                                "start_rect": lay["button_start"],
+                                "finish_rect": lay["button_finish"],
                                 "footer": f"{fps_now:.0f} fps   net {_rtt:.0f} ms"}
                     fb_screen.show(annotate, area=lay["video"], bg=hud.BG,
                                    overlay=lambda canvas, _i=hud_info: hud.draw(
