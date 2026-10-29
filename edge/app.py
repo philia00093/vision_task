@@ -19,7 +19,7 @@ from edge.camera import fourcc_str, open_camera, probe_modes
 from edge.capture import CaptureDeck, on_mouse
 from edge.constants import CAPTURE_SPECS, DEFAULT_TRAY_MIN_FILL, DEFAULT_YOLO_WEIGHTS, DEFAULT_ZONES_FILE, GREEN_MIN_FILL_RATIO, HAND_COLOR, IMAGE_SUFFIXES, PART_COLOR, TRAIL_COLOR, WINDOW, ZONE_COLORS
 from edge.defects import AreaChecker, compass_side, find_part
-from edge.drawing import (_measure_label, draw_area_verdict, draw_detection, draw_machine_state,
+from edge.drawing import (_measure_label, draw_area_verdict, draw_detection, draw_hint_panel, draw_machine_state,
                           row_y,
                           draw_overlay, draw_stage, draw_trail, draw_zone,
                           draw_text_box, load_cjk_font)
@@ -1091,44 +1091,6 @@ def main():
                         draw_text_box(view, btn_text, bx1 + 26, by1 + 16,
                                       (255, 255, 255), font=label_font)
 
-                if area_check is not None and area_check.judged > 0 and area_visible:
-                    # 固定占第 1 行（第 0 行是工位状态），行高固定 → 不会重叠
-                    draw_area_verdict(view, area_check.label(), ok=area_check.ok,
-                                      font=verdict_font or label_font,
-                                      top=status_height, row=1)
-
-                # 罗盘正反：第 3 行（0=状态 1=零件完整性 2=装配步数）
-                if side_result is not None:
-                    side_label, side_ratio = side_result
-                    side_text = ("罗盘 正面 合格" if side_label == "front" else "罗盘 装反 不合格")
-                    draw_area_verdict(view, side_text, ok=(side_label == "front"),
-                                      font=verdict_font or label_font,
-                                      top=status_height, row=3)
-
-                    # 阶段标签贴「装配区」框的右上角（左上角是区域名），和零件框互不遮挡
-                    if stage is not None:
-                        region = (tuple(args.stage_region) if args.stage_region
-                                  else tracker_zones.region("装配区"))
-                        if region is not None:
-                            rx, ry, rw, rh = region
-                            if stage_result is None:
-                                stage_text = "阶段 ?"
-                            elif stage_result["label"] == "unknown":
-                                stage_text = f"阶段 ? {stage_result['score']:.2f}"
-                            else:
-                                stage_text = (f"阶段 {stage_result['label']}"
-                                              f" {stage_result['score']:.2f}")
-                                # 近邻分支没有"摆角"这个概念，改报关键点数
-                                method = stage_result.get("method")
-                                if method == "nn":
-                                    stage_text += f" kp{stage_result.get('kp', 0)}"
-                                elif method in ("parts", "model"):
-                                    stage_text += ""     # 规则/模型结论，没有"摆角"这回事
-                                else:
-                                    stage_text += f" {stage_result['angle']:+.1f}°"
-                            draw_stage(view, (rx, ry, rx + rw, ry + rh), stage_text,
-                                       font=stage_font or label_font, top_margin=status_height)
-
                     # 手部框：帧格式里预留的槽位。电脑端将来接了手部识别，这里自动就画出来；
                     # 现在服务端一般发 valid=0，也就是不画。
                 now = time.time()
@@ -1201,17 +1163,34 @@ def main():
                 annotate = view
 
                 if detect:
-                    # 工位状态提示固定在整个屏幕的右上角（状态栏正下方）
-                    draw_machine_state(view, tracker_zones.machine_state(), font=label_font,
-                                       top=status_height)
-                    if assembled_step > 0:
-                        # 装配进度固定在整个画面右上角、状态提示下面一行
-                        step_text = f"装配到第 {assembled_step} 步"
-                        big = verdict_font or label_font
-                        # 第 0 行=工位状态，第 1 行=零件完整性，第 2 行=装配到第几步
-                        draw_text_box(view, step_text, view.shape[1] - 10,
-                                      row_y(status_height, 2, big),
-                                      (0, 220, 0), font=big, right=True)
+                    # ---- 右上角提示卡：工位 / 步骤 / 罗盘 / 完整性 / 圈数，集中一处 ----
+                    hints = [("工位", tracker_zones.machine_state(), (0, 200, 220))]
+                    if stage_result is not None:
+                        if stage_result.get("label") == "unknown":
+                            hints.append(("步骤", f"? {stage_result['score']:.2f}", (0, 200, 255)))
+                        else:
+                            hints.append(("步骤",
+                                          f"{stage_result['label']} {stage_result['score']:.2f}",
+                                          (0, 220, 0)))
+                    elif assembled_step > 0:
+                        hints.append(("步骤", f"第 {assembled_step} 步", (0, 220, 0)))
+                    if side_result is not None:
+                        side_label, _ratio = side_result
+                        hints.append(("罗盘",
+                                      "正面 合格" if side_label == "front" else "装反 不合格",
+                                      (0, 220, 0) if side_label == "front" else (0, 0, 255)))
+                    if (area_check is not None and area_check.judged > 0 and area_visible):
+                        # 卡片里只写结论和偏差，零件名/面积在日志里看
+                        hints.append(("完整性",
+                                      f"{'合格' if area_check.ok else '不合格'} "
+                                      f"{area_check.ratio*100:+.1f}%",
+                                      (0, 220, 0) if area_check.ok else (0, 0, 255)))
+                    if screw is not None and screw.state != "idle":
+                        hints.append(("杆子",
+                                      f"{screw.turns:.2f} / {screw.min_turns:g} 圈",
+                                      (0, 200, 255)))
+                    draw_hint_panel(view, hints, font=label_font,
+                                    top=status_height, margin=14)
 
                 # ---- 数据采集：数字键或按钮点击 ----
                 # 默认存**干净帧**（没有区域框/零件框/状态栏/按钮），这样误识别的框不会被
