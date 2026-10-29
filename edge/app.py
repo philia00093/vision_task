@@ -581,6 +581,23 @@ def main():
                     stage_num = assembled_step
                 if time.time() < force_initial_until:
                     stage_num = 0          # 刚点过"重置"：按初始状态处理
+                # 料盘（物料区）上还剩哪些件 —— 门控全部改成看这个
+                tray_names = set()
+                _zone_mat = tracker_zones.region("物料区")
+                if _zone_mat is not None:
+                    mx_, my_, mw_, mh_ = _zone_mat
+                    for _d in detections:
+                        if _d.get("predicted"):
+                            continue
+                        _b = _d["box"]
+                        _cx = (_b[0] + _b[2]) * 0.5
+                        _cy = (_b[1] + _b[3]) * 0.5
+                        if mx_ <= _cx <= mx_ + mw_ and my_ <= _cy <= my_ + mh_:
+                            tray_names.add(_d["name"])
+                # 完整性：罗盘还在料盘上时才测
+                area_gate = "compass" in tray_names
+                # 计圈：支撑杆已经从料盘拿走、罗盘还在料盘上（正在装支撑杆）
+                screw_gate = ("compass" in tray_names and "support" not in tray_names)
                 hud_rows = []
                 hud_step = "待识别"
                 hud_done = 0
@@ -697,6 +714,18 @@ def main():
                                  if not d.get("predicted") and _in_asm(d["box"])]
                     top_on = any(d["name"] == "top" for d in asm_parts)
                     asm_compass = next((d for d in asm_parts if d["name"] == "compass"), None)
+                    # 料盘上的罗盘也判（装之前看最清楚），装配区里优先
+                    if asm_compass is None and _zone_mat is not None:
+                        mx_, my_, mw_, mh_ = _zone_mat
+                        for _d in detections:
+                            if _d.get("predicted") or _d["name"] != "compass":
+                                continue
+                            _b = _d["box"]
+                            _cx = (_b[0] + _b[2]) * 0.5
+                            _cy = (_b[1] + _b[3]) * 0.5
+                            if mx_ <= _cx <= mx_ + mw_ and my_ <= _cy <= my_ + mh_:
+                                asm_compass = _d
+                                break
                     # 顶盖还没盖上的时候判一次，判出来就**锁住**：
                     # 顶盖一盖上罗盘看不见了，提示不能跟着消失
                     if not top_on and asm_compass is not None:
@@ -735,9 +764,10 @@ def main():
                                           flush=True)
                                 continue
                             if sx1 <= tx <= sx2 and sy1 <= ty <= sy2:
-                                if stage_num >= 2:
-                                    print(f"[螺丝] 现在到 step{stage_num} 了，"
-                                          f"计圈只在 step2 之前", flush=True)
+                                if not screw_gate:
+                                    print(f"[螺丝] 料盘上：{sorted(tray_names) or '空'}，"
+                                          f"计圈条件：支撑杆已拿走、罗盘还在料盘",
+                                          flush=True)
                                 elif not screw.running:
                                     screw.start()
                                     if rod_dot is not None:
@@ -905,21 +935,20 @@ def main():
                         if screw.state != before and screw.state in (OK, NG):
                             print(f"[螺丝] 停手：{screw.describe()}", flush=True)
                 # ---- 缺陷识别 1：compass 面积（偏导 → 轮廓 → 面积 → 和基准比）----
-                # 阶段到 step0 就说明**已经开始装配**了：来料完整性检测到此为止，
-                # 不再量面积、也不在屏上显示判定（零件已经装进去了，再判没意义）
-                assembly_started = bool(
-                    stage_result is not None
-                    and str(stage_result.get("label", "")).startswith("step"))
-                # 手在画面里 = 正在拿/放：手会挡住零件，量出来必然偏小（实测 -9.7% 误判），
-                # 所以有手就整帧跳过，不量也不显示。
-                hand_present = bool(tracker_parts is not None
-                                    and tracker_parts.runner.remote is not None
-                                    and tracker_parts.runner.remote.hand)
-                if hand_present or assembly_started:
+                # 什么时候测：只看**料盘上还有没有 compass**（area_gate），
+                # 不再看阶段号；手挡住零件时不量（实测会偏小 9.7%）。
+                # 手在不在画面里：看 MediaPipe 的手框（cls=4 或尾部 6 字节），
+                # 不能用 remote.hand —— 那个是**阶段模型**的结果，只要有阶段就一直为真，
+                # 结果面积检测全被跳过（"完整性一直不显示"就是这个原因）
+                hand_present = bool(
+                    tracker_parts is not None
+                    and (getattr(tracker_parts, "hand_box", None) is not None
+                         or (tracker_parts.runner.remote is not None
+                             and tracker_parts.runner.remote.hand_box is not None)))
+                if hand_present:
                     area_visible = False
                 if (area_check is not None and submitted_now and last_source is not None
-                        and not assembly_started and not hand_present
-                        and stage_num <= 0):            # 完整性只在 step0 之前测
+                        and not hand_present and area_gate):
                     target = next((d for d in detections
                                    if d["name"] == "compass" and not d.get("predicted")), None)
                     if target is not None:
@@ -929,15 +958,14 @@ def main():
                         bx1, by1, bx2, by2 = target["box"]
                         box_crop = ((bx1 - ox) / last_scale, (by1 - oy) / last_scale,
                                     (bx2 - ox) / last_scale, (by2 - oy) / last_scale)
-                        # 量面积的窗口**完全锁死**：中心和尺寸都用第一次标定时的，
-                        # 不再跟着检测框走（框每帧抖 1~2px，Otsu 阈值就跟着变，读数漂）
+                        # 窗口**尺寸**锁死在第一次标定（框大小抖动会让面积漂），
+                        # 中心跟着当前检测框走（零件在料盘上挪位置也得能测）
                         if getattr(area_check, "size", None) is None:
                             area_check.size = (box_crop[2] - box_crop[0],
                                                box_crop[3] - box_crop[1])
-                            area_check.roi_center = ((box_crop[0] + box_crop[2]) * 0.5,
-                                                     (box_crop[1] + box_crop[3]) * 0.5)
                         bw_, bh_ = area_check.size
-                        ccx, ccy = area_check.roi_center
+                        ccx = (box_crop[0] + box_crop[2]) * 0.5
+                        ccy = (box_crop[1] + box_crop[3]) * 0.5
                         box_crop = (ccx - bw_ / 2, ccy - bh_ / 2,
                                     ccx + bw_ / 2, ccy + bh_ / 2)
                         # 检测框只当"搜索窗"，边框和面积都由偏导找出来的零件轮廓决定
@@ -1174,7 +1202,7 @@ def main():
                         sync_misses += 1
 
                 # ---- 红点偏心计圈：杆子上贴了红点，点绕轴心画圆，角度累加就是圈数 ----
-                if rod_dot is not None and screw is not None and stage_num < 2:
+                if rod_dot is not None and screw is not None and screw_gate:
                     now_dot = time.time()
                     if now_dot - rod_dot_ts >= 1.0 / max(1.0, args.rod_fps):
                         rod_dot_ts = now_dot
