@@ -663,8 +663,8 @@ def main():
                 # ---- 触摸按钮 + 支撑杆计转（本机逻辑，不走网络）----
                     if touch is not None and screw is not None:
                         vh, vw = view.shape[:2]
-                        btn_w, btn_h = 420, 120
-                        bx2, by2 = vw - 30, vh - 30
+                        btn_w, btn_h = 360, 62          # 和底部条里的按钮一致
+                        bx2, by2 = vw - 24, vh - 11
                         bx1, by1 = bx2 - btn_w, by2 - btn_h
                         screw_rect = (bx1, by1, bx2, by2)
                         if fb_screen is not None:
@@ -1045,53 +1045,12 @@ def main():
                         cv2.circle(view, (dx_, dy_), max(6, args.line_width * 3), (0, 255, 255), 2)
                         cv2.circle(view, (ccx, ccy), 4, (255, 255, 0), -1)
                         cv2.line(view, (ccx, ccy), (dx_, dy_), (0, 255, 255), 1)
-                        draw_text_box(view, f"杆子 {rod_dot.turns:.2f} 圈 / 目标 "
-                                            f"{screw.min_turns:g} 圈",
-                                      dx_ + 10, dy_ - 30,
+                        draw_text_box(view,
+                                      f"{rod_dot.turns:.2f} / {screw.min_turns:g} 圈",
+                                      dx_ + 12, dy_ - 34,
                                       (0, 220, 0) if rod_dot.turns >= screw.min_turns
-                                      else (0, 200, 255), font=label_font)
-
-                    # ---- 屏幕右下角：开始装配支撑杆 按钮（触摸屏点它开始计转）----
-                    if screw is not None:
-                        vh, vw = view.shape[:2]
-                        btn_w, btn_h = 420, 120
-                        bx2, by2 = vw - 30, vh - 30
-                        bx1, by1 = bx2 - btn_w, by2 - btn_h
-                        color = {"idle": (200, 120, 0), "running": (0, 180, 220),
-                                 "ok": (0, 170, 0), "ng": (0, 0, 220)}.get(screw.state,
-                                                                         (200, 120, 0))
-                        # 圆角实心按钮（矩形 + 四个角圆），比直角块干净
-                        radius = 20
-                        cv2.rectangle(view, (bx1 + radius, by1), (bx2 - radius, by2),
-                                      color, -1)
-                        cv2.rectangle(view, (bx1, by1 + radius), (bx2, by2 - radius),
-                                      color, -1)
-                        for cx_ in (bx1 + radius, bx2 - radius):
-                            for cy_ in (by1 + radius, by2 - radius):
-                                cv2.circle(view, (cx_, cy_), radius, color, -1, cv2.LINE_AA)
-                        cv2.rectangle(view, (bx1 + radius, by1), (bx2 - radius, by1 + 2),
-                                      (255, 255, 255), -1)
-                        cv2.rectangle(view, (bx1 + radius, by2 - 2), (bx2 - radius, by2),
-                                      (30, 34, 40), -1)
-                        # 圈数进度条：拧到目标圈数就满格
-                        ratio = min(1.0, max(0.0, screw.turns / max(screw.min_turns, 1e-6)))
-                        pb_x1, pb_x2 = bx1 + 26, bx2 - 26
-                        pb_y1, pb_y2 = by2 - 36, by2 - 20
-                        cv2.rectangle(view, (pb_x1, pb_y1), (pb_x2, pb_y2), (20, 24, 30), -1)
-                        if ratio > 0:
-                            cv2.rectangle(view, (pb_x1, pb_y1),
-                                          (pb_x1 + int((pb_x2 - pb_x1) * ratio), pb_y2),
-                                          (90, 220, 120), -1)
-                        if screw.state == "idle":
-                            btn_text = "开始装配支撑杆"
-                        elif screw.state == "running":
-                            btn_text = f"装配中 {screw.turns:.2f} 圈"
-                        elif screw.state == "ok":
-                            btn_text = f"完成 {screw.turns:.2f} 圈 合格"
-                        else:
-                            btn_text = f"不合格 只转 {screw.turns:.2f} 圈"
-                        draw_text_box(view, btn_text, bx1 + 26, by1 + 16,
-                                      (255, 255, 255), font=label_font)
+                                      else (0, 200, 255), font=label_font,
+                                      bg=(38, 44, 54))
 
                     # 手部框：帧格式里预留的槽位。电脑端将来接了手部识别，这里自动就画出来；
                     # 现在服务端一般发 valid=0，也就是不画。
@@ -1165,34 +1124,71 @@ def main():
                 annotate = view
 
                 if detect:
-                    # ---- 右上角提示卡：工位 / 步骤 / 罗盘 / 完整性 / 圈数，集中一处 ----
-                    hints = [("工位", tracker_zones.machine_state(), (0, 200, 220))]
-                    if stage_result is not None:
-                        if stage_result.get("label") == "unknown":
-                            hints.append(("步骤", f"? {stage_result['score']:.2f}", (0, 200, 255)))
-                        else:
-                            hints.append(("步骤",
-                                          f"{stage_result['label']} {stage_result['score']:.2f}",
-                                          (0, 220, 0)))
+                    # ---- 底部信息条：工位 / 步骤 / 罗盘 / 完整性 / 圈数，一字排开 ----
+                    vh, vw = view.shape[:2]
+                    bar_h = 84
+                    y0 = vh - bar_h
+                    cv2.rectangle(view, (0, y0), (vw, vh), (20, 24, 30), -1)
+                    cv2.line(view, (0, y0), (vw, y0), (0, 176, 255), 2, cv2.LINE_AA)
+                    chips = [(tracker_zones.machine_state(), (0, 200, 255))]
+                    if stage_result is not None and stage_result.get("label") != "unknown":
+                        chips.append((f"步骤 {stage_result['label']}", (0, 220, 0)))
                     elif assembled_step > 0:
-                        hints.append(("步骤", f"第 {assembled_step} 步", (0, 220, 0)))
+                        chips.append((f"第 {assembled_step} 步", (0, 220, 0)))
                     if side_result is not None:
-                        side_label, _ratio = side_result
-                        hints.append(("罗盘",
-                                      "正面 合格" if side_label == "front" else "装反 不合格",
-                                      (0, 220, 0) if side_label == "front" else (0, 0, 255)))
+                        side_label, _r = side_result
+                        chips.append((("罗盘 正面", (0, 220, 0)) if side_label == "front"
+                                      else ("罗盘 装反", (0, 0, 255))))
                     if (area_check is not None and area_check.judged > 0 and area_visible):
-                        # 卡片里只写结论和偏差，零件名/面积在日志里看
-                        hints.append(("完整性",
-                                      f"{'合格' if area_check.ok else '不合格'} "
-                                      f"{area_check.ratio*100:+.1f}%",
-                                      (0, 220, 0) if area_check.ok else (0, 0, 255)))
-                    if screw is not None and screw.state != "idle":
-                        hints.append(("杆子",
-                                      f"{screw.turns:.2f} / {screw.min_turns:g} 圈",
-                                      (0, 200, 255)))
-                    draw_hint_panel(view, hints, font=label_font,
-                                    top=status_height, margin=14)
+                        chips.append((("完整性 合格", (0, 220, 0)) if area_check.ok
+                                      else ("完整性 不合格", (0, 0, 255))))
+                    chip_x = 24
+                    for text, color in chips:
+                        draw_text_box(view, text, chip_x, y0 + 25, color,
+                                      font=label_font, bg=(38, 44, 54))
+                        chip_x += _measure_label(text, label_font)[0] + 14
+                        if chip_x > vw - 400:
+                            break
+
+                    # ---- 底部条右侧：开始装配支撑杆 按钮（触摸屏点它开始计转）----
+                    if screw is not None:
+                        vh, vw = view.shape[:2]
+                        bar_h = 84
+                        y0 = vh - bar_h
+                        btn_w, btn_h = 360, 62
+                        bx2, by2 = vw - 24, vh - 11
+                        bx1, by1 = bx2 - btn_w, by2 - btn_h
+                        color = {"idle": (200, 120, 0), "running": (0, 150, 200),
+                                 "ok": (0, 160, 0), "ng": (0, 0, 200)}.get(
+                                     screw.state, (200, 120, 0))
+                        radius = 14
+                        cv2.rectangle(view, (bx1 + radius, by1), (bx2 - radius, by2),
+                                      color, -1)
+                        cv2.rectangle(view, (bx1, by1 + radius), (bx2, by2 - radius),
+                                      color, -1)
+                        for cx_ in (bx1 + radius, bx2 - radius):
+                            for cy_ in (by1 + radius, by2 - radius):
+                                cv2.circle(view, (cx_, cy_), radius, color, -1, cv2.LINE_AA)
+                        if screw.state == "idle":
+                            btn_text = "开始装配支撑杆"
+                        elif screw.state == "running":
+                            btn_text = f"装配中 {screw.turns:.2f} / {screw.min_turns:g} 圈"
+                        elif screw.state == "ok":
+                            btn_text = f"完成 {screw.turns:.2f} 圈 合格"
+                        else:
+                            btn_text = f"不合格 {screw.turns:.2f} 圈"
+                        draw_text_box(view, btn_text, bx1 + 20, by1 + 14,
+                                      (255, 255, 255), font=label_font)
+                        if screw.state == "running":
+                            ratio = min(1.0, max(0.0, screw.turns / max(screw.min_turns, 1e-6)))
+                            pb_x1, pb_x2 = bx1 + 20, bx2 - 20
+                            pb_y1, pb_y2 = by2 - 12, by2 - 7
+                            cv2.rectangle(view, (pb_x1, pb_y1), (pb_x2, pb_y2),
+                                          (20, 24, 30), -1)
+                            if ratio > 0:
+                                cv2.rectangle(view, (pb_x1, pb_y1),
+                                              (pb_x1 + int((pb_x2 - pb_x1) * ratio), pb_y2),
+                                              (90, 220, 120), -1)
 
                 # ---- 数据采集：数字键或按钮点击 ----
                 # 默认存**干净帧**（没有区域框/零件框/状态栏/按钮），这样误识别的框不会被
