@@ -689,20 +689,29 @@ def main():
                                 else:
                                     calib_pts.append(tuple(rod_dot.dot))
                                     if len(calib_pts) >= 3:
+                                        import math as _math
                                         from edge.rod_dot import circumcenter
-                                        center = circumcenter(*calib_pts[:3])
-                                        if center is None:
-                                            calib_msg = "三点共线，重标"
-                                            calib_pts.clear()
+                                        pts3 = [tuple(calib_pts[i]) for i in range(3)]
+                                        spread = min(_math.dist(pts3[0], pts3[1]),
+                                                     _math.dist(pts3[1], pts3[2]),
+                                                     _math.dist(pts3[0], pts3[2]))
+                                        center = circumcenter(*pts3)
+                                        radius = (_math.dist(center, pts3[0])
+                                                  if center is not None else 0.0)
+                                        if center is None or spread < 25 or not (20 <= radius <= 200):
+                                            # 三点挨得太近/几乎共线：算出来的圆心没有意义，
+                                            # 宁可拒绝也别拿它去锁死（会把轴心定到红点旁边 8px）
+                                            calib_msg = "三点太近，转开再标"
+                                            print(f"[红点] 标定被拒绝：点 {pts3} 最小间距 "
+                                                  f"{spread:.0f}px 半径 {radius:.0f}px", flush=True)
                                         else:
                                             rod_dot.set_center(*center)
                                             calib_msg = (f"圆心 ({center[0]:.0f},"
-                                                         f"{center[1]:.0f})")
-                                            calib_pts.clear()   # 下次按重新来 3 点
+                                                         f"{center[1]:.0f}) R{radius:.0f}")
                                             print(f"[红点] 三点标定圆心 "
                                                   f"({center[0]:.0f},{center[1]:.0f}) "
-                                                  f"点 {[tuple(round(v) for v in p) for p in calib_pts[:3]]}",
-                                                  flush=True)
+                                                  f"R={radius:.0f}px 点 {pts3}", flush=True)
+                                        calib_pts.clear()   # 下次按重新来 3 点
                                     else:
                                         calib_msg = f"标定中 {len(calib_pts)}/3"
                                 continue
