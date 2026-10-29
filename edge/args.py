@@ -206,7 +206,7 @@ DETECT_ARGUMENTS = (
     (("--part-pos-tol",), dict(type=float, default=0.10,
                                help="零件必须落在标定位置的 ±这个比例内才判、才显示"
                                     "（相对画面宽高，默认 10%%）")),
-    (("--part-tol",), dict(type=float, default=0.05,
+    (("--part-tol",), dict(type=float, default=0.08,
                            help="面积容差：相对基准超过这个比例判不合格（默认 4%%）")),
     (("--part-window",), dict(type=int, default=15,
                               help="面积取最近多少次的中位数（滤掉单帧离群值）")),
