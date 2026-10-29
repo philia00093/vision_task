@@ -568,6 +568,28 @@ class YoloRunner:
             return self._detect_ultralytics(frame)
         return []
 
+    def reconnect(self) -> bool:
+        """服务端比树莓派晚起来时用：没就绪就重连一次。
+
+        之前的问题是：开机那一下连不上（比如电脑端正在重启、模型还在加载），
+        树莓派就**永久降级**成"只识别料盘"，完整性/零件/罗盘全都不工作，
+        看起来像"逻辑丢了"。这里允许重试。
+        """
+        if self.ready:
+            return True
+        if self.backend != "http":
+            return False
+        old_remote = self.remote
+        self.remote = None
+        self.error = ""
+        if old_remote is not None:
+            try:                                  # 先收掉旧连接（线程/套接字）
+                old_remote.close()
+            except Exception:
+                pass
+        self._load()
+        return self.ready
+
     def close(self) -> None:
         if self.remote is not None:
             self.remote.close()

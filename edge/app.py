@@ -448,6 +448,7 @@ def main():
     side_ng_streak = 0          # 罗盘当前连续装反帧数
     area_ng_max = 0             # 本次会话里最长的一段连续不合格
     side_ng_max = 0             # 本次会话里最长的一段连续装反
+    last_reconnect = 0.0        # 上次尝试重连识别服务的时间
     screen_rec = ScreenRecorder(
         server_url=(args.server_url or ""),
         fps=float(getattr(args, "rec_fps", 12.0) or 12.0))
@@ -1489,6 +1490,21 @@ def main():
                         if tracker_parts is not None and not tracker_parts.enabled:
                             print(f"零件跟踪未启用：{tracker_parts.error}")
                     break
+
+                # ---- 识别服务掉了/晚起来：每 10 秒重连一次（别永久降级）----
+                if (tracker_parts is not None and not tracker_parts.enabled
+                        and time.time() - last_reconnect >= 10.0):
+                    last_reconnect = time.time()
+                    try:
+                        if tracker_parts.runner.reconnect():
+                            print(f"零件跟踪：已连上识别服务（{args.server_url}）",
+                                  flush=True)
+                        else:
+                            print(f"零件跟踪：还没连上，10 秒后再试"
+                                  f"（{tracker_parts.runner.error}）", flush=True)
+                    except Exception as _re:
+                        print(f"零件跟踪：重连出错 {type(_re).__name__}: {_re}",
+                              flush=True)
 
                 # ---- 固定节拍：采集/入队/出队同一个频率，帧率不再忽快忽慢 ----
                 if tick_period > 0:
