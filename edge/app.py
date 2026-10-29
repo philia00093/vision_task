@@ -1222,7 +1222,7 @@ def main():
                                 "btn_state": hud_btn_state, "btn_text": hud_btn_text,
                                 "ratio": hud_ratio, "verdict": hud_verdict,
                                 "footer": f"{fps_now:.0f} fps   net {_rtt:.0f} ms"}
-                    fb_screen.show(annotate, area=lay["video"],
+                    fb_screen.show(annotate, area=lay["video"], bg=hud.BG,
                                    overlay=lambda canvas, _i=hud_info: hud.draw(
                                        canvas, _i, hud_big, hud_small))
                     keys_pressed = 255

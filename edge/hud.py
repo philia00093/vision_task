@@ -28,11 +28,13 @@ from __future__ import annotations
 
 import cv2
 
-CYAN = (255, 229, 0)          # BGR：亮青
-WHITE = (245, 248, 252)
-DIM = (150, 160, 172)
-PANEL = (22, 27, 34)
-LINE = (70, 78, 90)
+# 淡蓝底 + 黑字（BGR）
+BG = (245, 232, 214)          # 整屏底色：淡蓝
+PANEL = BG
+CYAN = (178, 111, 31)         # 深蓝：边框/强调（浅底上才看得清）
+WHITE = (10, 10, 10)          # 主文字：黑
+DIM = (70, 62, 55)            # 次要文字：深灰
+LINE = (150, 134, 118)        # 分隔线：灰蓝
 
 
 def layout(width: int, height: int) -> dict:

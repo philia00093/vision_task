@@ -111,7 +111,7 @@ class FbWriter:
         return data
 
     # ------------------------------------------------------------ 对外
-    def show(self, frame, overlay=None, area=None) -> None:
+    def show(self, frame, overlay=None, area=None, bg=None) -> None:
         """显示一帧（BGR，任意尺寸）。
 
         area 给了就把画面缩进这块屏幕矩形（其余地方黑着，留给 HUD）；
@@ -124,7 +124,11 @@ class FbWriter:
             screen = self._fit(frame)
         else:
             screen = np.zeros((self.height, self.width, 3), np.uint8)
+            if bg is not None:
+                screen[:] = bg
             x, y, w, h = area if area is not None else (0, 0, self.width, self.height)
+            if bg is not None:                 # 画面区留黑，免得淡蓝底透进画面边缘
+                cv2.rectangle(screen, (x, y), (x + w, y + h), (0, 0, 0), -1)
             fh, fw = frame.shape[:2]
             scale = min(w / fw, h / fh)
             nw, nh = max(1, int(round(fw * scale))), max(1, int(round(fh * scale)))
