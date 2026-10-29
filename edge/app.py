@@ -450,6 +450,7 @@ def main():
     overall_verdict = None      # 总判定结果（点"判定"按钮后才有值）
     recording = False           # 电脑端是否正在录像
     force_initial_until = 0.0   # 重置后这几秒内强制按 step0 处理（让完整性重新测）
+    integrity_locked = None     # 按"质检结束"后锁定的完整性结论 (ok, ratio)
     # ---- 接收缓冲的"一次性预充" ----
     # 启动阶段先攒够 --preroll 帧（约 0.1~0.3 秒）再开始出图，避免开局抖动/空跳；
     # 攒够之后这个判断就永久关掉，不再影响后续显示。
@@ -753,6 +754,8 @@ def main():
                         vx_r2, vy_r2 = vx_r + vw_r, vy_r + vh_r
                         ax_r, ay_r, aw_r, ah_r = _lay["button_reset_all"]
                         ax_r2, ay_r2 = ax_r + aw_r, ay_r + ah_r
+                        qx_r, qy_r, qw_r, qh_r = _lay["button_qc"]
+                        qx_r2, qy_r2 = qx_r + qw_r, qy_r + qh_r
                         screw_rect = (bx1, by1, bx2, by2)  # 兼容旧变量
                         for tx, ty, pressed in touch.poll():
                             if not pressed:
@@ -775,6 +778,19 @@ def main():
                                     print("[螺丝] 开始装配：统计圈数，目标 ≥ "
                                           f"{screw.min_turns:g} 圈", flush=True)
                                 continue
+                            if qx_r <= tx <= qx_r2 and qy_r <= ty <= qy_r2:
+                                # 完整性检验结束：把当前结论锁下来（一按就出结果）
+                                if (area_check is not None and area_check.calibrated
+                                        and area_check.judged > 0):
+                                    integrity_locked = (bool(area_check.ok),
+                                                        float(area_check.ratio))
+                                    print(f"[质检] 完整性 {area_check.describe()} → 已锁定",
+                                          flush=True)
+                                else:
+                                    integrity_locked = None
+                                    print("[质检] 还没测到完整性（罗盘不在料盘或刚重置）",
+                                          flush=True)
+                                continue
                             if ax_r <= tx <= ax_r2 and ay_r <= ty <= ay_r2:
                                 # 一键回到初始状态
                                 assembled_step = 0
@@ -782,6 +798,7 @@ def main():
                                 stage_result = None
                                 side_result = None
                                 overall_verdict = None
+                                integrity_locked = None
                                 area_ng_streak = side_ng_streak = 0
                                 area_ng_max = side_ng_max = 0
                                 if area_check is not None:
@@ -825,7 +842,11 @@ def main():
                                     stage_num = assembled_step
                                 # 只看**按下这一刻**的最终状态：完整性合格、罗盘正面、步骤到 step3
                                 bad = []
-                                if (area_check is None or not area_check.calibrated
+                                if integrity_locked is not None:
+                                    if not integrity_locked[0]:
+                                        bad.append(f"完整性不合格 "
+                                                   f"{integrity_locked[1]*100:+.1f}%")
+                                elif (area_check is None or not area_check.calibrated
                                         or area_check.judged <= 0):
                                     bad.append("完整性还没测到")
                                 elif not area_check.ok:
@@ -1356,7 +1377,10 @@ def main():
                                        f"{area_check.ratio*100:+.1f}%")
                     elif area_check is not None and area_check.calibrated:
                         hud_verdict = "—"
-                    # 面板里固定一行"完整性"，没数据就写 ——（提示区不能时有时无）
+                    # 面板里固定一行"完整性"：锁定了就显示锁定值，否则显示实时值
+                    if integrity_locked is not None:
+                        hud_verdict = (f"{'合格' if integrity_locked[0] else '不合格'} "
+                                       f"{integrity_locked[1]*100:+.1f}%")
                     hud_rows.append(("完整性", hud_verdict or "—"))
                     if screw is not None and screw.state != "idle":
                         hud_rows.append(("圈数",
@@ -1456,6 +1480,7 @@ def main():
                                 "record_rect": lay["button_record"],
                                 "recording": recording,
                                 "reset_all_rect": lay["button_reset_all"],
+                                "qc_rect": lay["button_qc"],
                                 "footer": f"{fps_now:.0f} fps   net {_rtt:.0f} ms"}
                     fb_screen.show(annotate, area=lay["video"], bg=hud.BG,
                                    overlay=lambda canvas, _i=hud_info: hud.draw(

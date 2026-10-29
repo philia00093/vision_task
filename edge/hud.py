@@ -52,11 +52,13 @@ def layout(width: int, height: int) -> dict:
     button_h = 58
     # 从右往左排：结束结算 / 重置标定 / 开始装配
     # 从右往左排：重置 / 录制 / 判定 / 结束 / 标定 / 开始
+    qc_w = 66
     reset_all_w, rec_w, judge_w, finish_w, reset_w, start_w = 64, 72, 62, 66, 66, 76
     x_right = bottom[0] + bottom[2] - 8
     y_btn = bottom[1] + (bottom[3] - button_h) // 2
     button_reset_all = (x_right - reset_all_w, y_btn, reset_all_w, button_h)
-    button_record = (button_reset_all[0] - rec_w - 6, y_btn, rec_w, button_h)
+    button_qc = (button_reset_all[0] - qc_w - 6, y_btn, qc_w, button_h)
+    button_record = (button_qc[0] - rec_w - 6, y_btn, rec_w, button_h)
     button_judge = (button_record[0] - judge_w - 6, y_btn, judge_w, button_h)
     button_finish = (button_judge[0] - finish_w - 6, y_btn, finish_w, button_h)
     button_reset = (button_finish[0] - reset_w - 6, y_btn, reset_w, button_h)
@@ -66,7 +68,7 @@ def layout(width: int, height: int) -> dict:
             "button": button, "button_reset": button_reset,
             "button_start": button_start, "button_finish": button_finish,
             "button_judge": button_judge, "button_record": button_record,
-            "button_reset_all": button_reset_all}
+            "button_reset_all": button_reset_all, "button_qc": button_qc}
 
 
 def _chip(canvas, text, x, y, color, font, right=False, pad=8, bg=None):
@@ -162,3 +164,4 @@ def draw(canvas, info: dict, font_big=None, font_small=None) -> None:
     recording = bool(info.get("recording"))
     _small_button(info.get("record_rect"), "停止" if recording else "录制", recording)
     _small_button(info.get("reset_all_rect"), "重置", True)
+    _small_button(info.get("qc_rect"), "质检", True)
