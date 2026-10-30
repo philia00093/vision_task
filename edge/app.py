@@ -18,7 +18,8 @@ from edge.args import build_parser
 from edge.camera import fourcc_str, open_camera, probe_modes
 from edge.capture import CaptureDeck, on_mouse
 from edge.constants import CAPTURE_SPECS, DEFAULT_TRAY_MIN_FILL, DEFAULT_YOLO_WEIGHTS, DEFAULT_ZONES_FILE, GREEN_MIN_FILL_RATIO, HAND_COLOR, IMAGE_SUFFIXES, PART_COLOR, TRAIL_COLOR, WINDOW, ZONE_COLORS
-from edge.defects import AreaChecker, bright_area, compass_side, find_part
+from edge.defects import (AreaChecker, bright_area, compass_side, find_part,
+                          measure_part)
 from edge.screen_rec import ScreenRecorder
 from edge.drawing import (_measure_label, draw_area_verdict, draw_detection, draw_hint_panel, draw_machine_state,
                           row_y,
@@ -1003,38 +1004,36 @@ def main():
                     area_visible = False
                 if (area_check is not None and submitted_now and last_source is not None
                         and not hand_present and area_gate):
-                    target = next((d for d in detections
-                                   if d["name"] == "compass" and not d.get("predicted")), None)
+                    # 只量**料盘上**那颗罗盘：手拿的、装配区那颗都不参与。
+                    # 之前取"第一个 compass 检测"，两个罗盘轮换着量，读数就跳 9%。
+                    target = None
+                    _tcands = [d for d in detections
+                               if d["name"] == "compass" and not d.get("predicted")]
+                    if _tcands:
+                        if _zone_mat is not None:
+                            mx_, my_, mw_, mh_ = _zone_mat
+
+                            def _in_tray(_d):
+                                _b = _d["box"]
+                                return (mx_ <= (_b[0] + _b[2]) * 0.5 <= mx_ + mw_
+                                        and my_ <= (_b[1] + _b[3]) * 0.5 <= my_ + mh_)
+
+                            _tray = [d for d in _tcands if _in_tray(d)]
+                            target = _tray[0] if _tray else _tcands[0]
+                        else:
+                            target = _tcands[0]
+                    area_visible = False
+                    part = None
                     if target is not None:
-                        # 框是 view 坐标，先换回"模型看到的那张裁剪图"的坐标再量：
-                        # 同一分辨率下量出来的面积才稳（全分辨率 view 上互换两个峰，CV 2%）
+                        # 框是 view 坐标，先换回"模型看到的那张裁剪图"的坐标再量
                         ox, oy = last_offset
                         bx1, by1, bx2, by2 = target["box"]
                         box_crop = ((bx1 - ox) / last_scale, (by1 - oy) / last_scale,
                                     (bx2 - ox) / last_scale, (by2 - oy) / last_scale)
-                        # 窗口**尺寸**锁死在第一次标定（框大小抖动会让面积漂），
-                        # 中心跟着当前检测框走（零件在料盘上挪位置也得能测）
-                        if getattr(area_check, "size", None) is None:
-                            area_check.size = (box_crop[2] - box_crop[0],
-                                               box_crop[3] - box_crop[1])
-                        bw_, bh_ = area_check.size
-                        ccx = (box_crop[0] + box_crop[2]) * 0.5
-                        ccy = (box_crop[1] + box_crop[3]) * 0.5
-                        box_crop = (ccx - bw_ / 2, ccy - bh_ / 2,
-                                    ccx + bw_ / 2, ccy + bh_ / 2)
-                        # 检测框只当"搜索窗"，边框和面积都由偏导找出来的零件轮廓决定
-                        # （实测框抖 ±5px，轮廓面积只变 0.46%；直接拿框裁会变 7%）
-                        # 偏导求边缘 → Otsu → 最大外轮廓面积（原口径）；
-                        # 搜索窗用锁死的那块（search=0 不再外扩），读数才稳
-                        part = find_part(last_source, box_crop, search=0.0,
-                                         thr=getattr(area_check, "edge_thr", None),
-                                         bright_thr=getattr(area_check, "bright_thr", None))
-                        if part is not None:
-                            if getattr(area_check, "edge_thr", None) is None:
-                                area_check.edge_thr = part.get("thr")
-                            if getattr(area_check, "bright_thr", None) is None:
-                                area_check.bright_thr = part.get("bright_thr")
-                        area_visible = False
+                        # 第二版量法：亮区分割 + 亚像素面积 m00。
+                        # 阈值只在第一次量到时定死，之后不跟光照/EXIF 变，读数才不跳。
+                        part = measure_part(last_source, box_crop,
+                                            thr=getattr(area_check, "thr", None))
                         if part is not None:
                             # 只在零件摆到"标定位置 ±10%"时才判、才显示；
                             # 拿在手上/路过画面的那些帧既不量也不显示。
@@ -1042,7 +1041,10 @@ def main():
                                                                last_source.shape)
                             if in_pos is False:
                                 part = None
-                        if part is not None:
+                            elif getattr(area_check, "thr", None) is None:
+                                area_check.thr = part["thr"]        # 阈值定死
+                    if part is not None:
+                        if True:
                             was_ok = area_check.ok
                             area_check.push(part["area"])
                             area_visible = True
@@ -1059,7 +1061,7 @@ def main():
                                     win = last_source[wy:wy + wh, wx:wx + ww].copy()
                                     # 画"材料掩膜"的轮廓（就是实际参与面积的那块），
                                     # 不再画边缘带的外沿（会整体偏外 2~3px）
-                                    mat = part.get("material")
+                                    mat = part.get("mask")
                                     if mat is not None:
                                         cnts, _ = cv2.findContours(mat, cv2.RETR_EXTERNAL,
                                                                    cv2.CHAIN_APPROX_SIMPLE)

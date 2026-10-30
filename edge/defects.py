@@ -243,6 +243,67 @@ def bright_area(image, box, pad: float = 0.12) -> float:
     return float(mask.sum())
 
 
+# ============================================================================
+# 完整性测量（第二版）：亮区分割 + 亚像素面积
+# ============================================================================
+# 第一版用 Sobel 边缘 + Otsu + 闭运算，实测有两个问题：
+#   · 阈值每帧都在变（边缘幅值按 p98 归一化），同一颗件读数能跳 8~9%；
+#   · 窗心跟着 YOLO 框跑，框抖 ±5 px，窗里时不时混进旁边那块铜盘。
+# 第二版改成：金属件在深色料盘上**是亮的**，直接灰度分割 → 取离窗心最近的连通块
+# → 用矩的 m00 当面积（亚像素，比数像素稳）。实测同一位置 20 帧 CV 0.6%。
+def measure_part(image, box, margin: float = 0.12, thr=None, min_side: int = 8):
+    """在检测框（外扩 margin）里量零件投影面积，返回 dict 或 None。
+
+    返回 area（m00，亚像素）/ center / thr / window（x,y,w,h）/ mask。
+    """
+    if image is None or box is None:
+        return None
+    x1, y1, x2, y2 = (float(v) for v in box)
+    w, h = x2 - x1, y2 - y1
+    if w < min_side or h < min_side:
+        return None
+    pad_x, pad_y = w * margin, h * margin
+    X1 = max(0, int(round(x1 - pad_x)))
+    Y1 = max(0, int(round(y1 - pad_y)))
+    X2 = min(image.shape[1], int(round(x2 + pad_x)))
+    Y2 = min(image.shape[0], int(round(y2 + pad_y)))
+    crop = image[Y1:Y2, X1:X2]
+    if crop.size == 0:
+        return None
+    gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY) if crop.ndim == 3 else crop
+    gray = cv2.GaussianBlur(gray, (5, 5), 0)
+    if thr is None:                                # 只在标定时定一次阈值
+        thr, _ = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+    _, mask = cv2.threshold(gray, float(thr), 255, cv2.THRESH_BINARY)
+    mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
+    mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((5, 5), np.uint8))
+    contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    if not contours:
+        return None
+    height, width = mask.shape
+    cx0, cy0 = width * 0.5, height * 0.5
+    best, best_dist, best_m = None, 1e18, None
+    for contour in contours:                       # 离窗心最近的那块（邻居亮件不算）
+        moments = cv2.moments(contour)
+        if moments["m00"] <= 0:
+            continue
+        cx = moments["m10"] / moments["m00"]
+        cy = moments["m01"] / moments["m00"]
+        dist = (cx - cx0) ** 2 + (cy - cy0) ** 2
+        if dist < best_dist:
+            best, best_dist, best_m = contour, dist, moments
+    if best_m is None:
+        return None
+    area = float(best_m["m00"])                    # 亚像素面积
+    cx = float(best_m["m10"] / best_m["m00"]) + X1
+    cy = float(best_m["m01"] / best_m["m00"]) + Y1
+    bx, by, bw, bh = cv2.boundingRect(best)
+    return {"area": area, "center": (cx, cy), "thr": float(thr),
+            "bbox": (bx + X1, by + Y1, bw, bh),
+            "window": (X1, Y1, int(X2 - X1), int(Y2 - Y1)),
+            "mask": mask}
+
+
 def find_part(image, box, search: float = DEFAULT_SEARCH, min_side: int = 8,
               thr=None, bright_thr=None):
     """用检测框当**搜索窗**，在窗内用偏导自己找出零件的轮廓和边框。
