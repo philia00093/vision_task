@@ -450,6 +450,10 @@ def main():
     area_ng_max = 0             # 本次会话里最长的一段连续不合格
     side_ng_max = 0             # 本次会话里最长的一段连续装反
     last_reconnect = 0.0        # 上次尝试重连识别服务的时间
+    prof_body = prof_draw = 0.0  # 主循环体 / 画屏 累计耗时（定位帧率瓶颈用）
+    draw_interval = (1.0 / float(args.draw_fps)) if float(args.draw_fps) > 0 else 0.0
+    last_draw_ts = 0.0          # 上次真正画屏的时间（画屏节流用）
+    prof_n = 0                   # 这 5 秒跑了几轮
     screen_rec = ScreenRecorder(
         server_url=(args.server_url or ""),
         fps=float(getattr(args, "rec_fps", 12.0) or 12.0))
@@ -534,6 +538,7 @@ def main():
     try:
         while True:
             try:
+                _t_iter = time.perf_counter()
                 if is_image:                                  # 图片源只处理一帧
                     if frame_count:
                         break
@@ -1358,12 +1363,19 @@ def main():
                             dbg_dropped, dbg_sent = rr.dropped, rr.sent
                         print(f"[对齐] 命中 {sync_matched} 无seq {sync_noseq} 无结果 {sync_nohit}{dbg}",
                               flush=True)
-                        sync_matched = sync_fallback = sync_noseq = sync_nohit = 0
-                        print(f"[fps] 主循环 {fps_now:.1f} fps | 画面滞后 {lag_ms:.0f}ms"
+                        _n = max(prof_n, 1)
+                        _body_ms = prof_body / _n * 1000.0
+                        _draw_ms = prof_draw / _n * 1000.0
+                        print(f"[fps] 主循环 {fps_now:.1f} fps"
+                              f"（循环体 {_body_ms:.1f} ms + 画屏 {_draw_ms:.1f} ms）"
+                              f" | 画面滞后 {lag_ms:.0f}ms"
                               f"（含网络往返）{net} | 同步命中 {hit:.0f}%"
                               f" | 帧框对齐 {align:.0f}%"
                               f" | 队列 {len(sync_ring)}帧"
                               f" | 已处理 {frame_count} 帧", flush=True)
+                        sync_matched = sync_fallback = sync_noseq = sync_nohit = 0
+                        prof_body = prof_draw = 0.0
+                        prof_n = 0
                 gray = None
                 # 清晰度统计：1280x960 的 Laplacian 要 ~50ms，是主循环最尖的尖峰。
                 # 改成每 60 帧、在半分辨率上算（~12ms），数值仍能反映"糊没糊"。
@@ -1508,6 +1520,8 @@ def main():
                         print(f"零件跟踪：重连出错 {type(_re).__name__}: {_re}",
                               flush=True)
 
+                prof_body += time.perf_counter() - _t_iter
+                prof_n += 1
                 # ---- 固定节拍：采集/入队/出队同一个频率，帧率不再忽快忽慢 ----
                 if tick_period > 0:
                     next_tick += tick_period
@@ -1517,7 +1531,10 @@ def main():
                     else:
                         next_tick = time.time()               # 落后太多就重新对齐，不追帧
 
-                if fb_screen is not None:
+                draw_due = (draw_interval <= 0.0
+                            or time.time() - last_draw_ts >= draw_interval)
+                if fb_screen is not None and draw_due:
+                    last_draw_ts = time.time()
                     lay = hud.layout(scr_w, scr_h)
                     _rtt = (tracker_parts.runner.remote.round_trip_ms
                             if tracker_parts is not None
@@ -1534,9 +1551,13 @@ def main():
                                 "reset_all_rect": lay["button_reset_all"],
                                 "qc_rect": lay["button_qc"],
                                 "footer": f"{fps_now:.0f} fps   net {_rtt:.0f} ms"}
+                    _t_draw = time.perf_counter()
                     fb_screen.show(annotate, area=lay["video"], bg=hud.BG,
                                    overlay=lambda canvas, _i=hud_info: hud.draw(
                                        canvas, _i, hud_big, hud_small))
+                    prof_draw += time.perf_counter() - _t_draw
+                    keys_pressed = 255
+                elif fb_screen is not None:
                     keys_pressed = 255
                 elif show_window:
                     cv2.imshow(WINDOW, annotate)

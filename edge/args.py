@@ -38,6 +38,9 @@ DETECT_ARGUMENTS = (
                                      "http=**把算力放到局域网里的电脑**（跑 infer_server.py）")),
     (("--server-url",), dict(default=DEFAULT_SERVER_URL,
                              help="http 后端：电脑上识别服务的地址，如 http://192.168.1.10:8080")),
+    (("--draw-fps",), dict(type=float, default=20.0,
+                           help="屏幕最多每秒重画几次（画屏在主循环里占 26ms，"
+                                "压一压能把识别帧率提上去；0=每帧都画）")),
     (("--rec-fps",), dict(type=float, default=12.0,
                           help="按「录制」录屏幕时的帧率（默认 12）")),
     (("--server-token",), dict(default="",
