@@ -36,6 +36,7 @@ from server.model import (DEFAULT_WEIGHTS, LAST, LAST_LOCK, STAGE, STAGE_ZONE, S
                           infer, infer_stage, load_model, load_stage_model)
 from server.pipeline import InferPipeline
 from edge.defects import compass_side       # 罗盘正反：只在电脑端算，树莓派不参与
+from server.top_spin import TopSpin         # 顶部零件红点计圈（电脑端算）
 
 # 保存"干净帧"的目录：存的是树莓派上传的原始 JPEG，**没有任何画框**
 SNAPSHOT_DIR = Path(__file__).resolve().parent.parent / "output" / "snapshots"
@@ -111,6 +112,8 @@ class Recorder:
 
 
 RECORDER = Recorder()
+TOP_SPIN = TopSpin(target_turns=2.0)     # 顶部零件转 2 圈算到位
+_TOP_LOG = {"t": 0.0, "done": False}    # 顶部计圈的日志节流
 from server.web import PAGE_HTML
 
 # 阶段模型/手部/罗盘的串行锁（见 _handle_binary 里的说明）
@@ -176,6 +179,7 @@ class Handler(BaseHTTPRequestHandler):
                            "size": LAST["size"], "count": LAST["count"],
                            "step": LAST["step"], "flags": list(LAST["flags"]),
                            "hand": LAST["hand"], "compass": LAST.get("compass"),
+                           "top_turns": LAST.get("top_turns"),
                            "age": (round(time.time() - LAST["time"], 3)
                                    if LAST["time"] else None),
                            "queue": (Handler.pipeline.stats()
@@ -205,6 +209,16 @@ class Handler(BaseHTTPRequestHandler):
                         "points": (last[0].get("points") or []) if last else [],
                         "cost_ms": round(HANDS.get("cost_ms", 0.0), 1),
                         "hits": HANDS.get("hits", 0)})
+            return
+        if path == "/turns":                              # 顶部零件圈数：status / reset
+            query = urllib.parse.parse_qs(self.path.split("?", 1)[1]) \
+                if "?" in self.path else {}
+            action = (query.get("action") or ["status"])[0]
+            if action in ("reset", "zero"):
+                TOP_SPIN.reset()
+                with LAST_LOCK:
+                    LAST["top_turns"] = TOP_SPIN.status()
+            self._send({"ok": True, "action": action, "top_turns": TOP_SPIN.status()})
             return
         if path == "/record":                             # 装配录像开/关
             query = urllib.parse.parse_qs(self.path.split("?", 1)[1]) \
@@ -334,6 +348,25 @@ class Handler(BaseHTTPRequestHandler):
                         break
             except Exception as error:                    # 判定失败不能拖垮整帧推理
                 print(f"[罗盘] 判定失败：{type(error).__name__}: {error}")
+            # 顶部零件（top）红点计圈：在 top 框里找红点，绕框中心的角度逐帧累加。
+            # 树莓派那边暂时不接，只写进 /state 和日志，先在这边把数看出来。
+            try:
+                names = STATE.get("names") or {}
+                top_box = next((item[:4] for item in boxes
+                                if names.get(int(item[4])) == "top"), None)
+                top_state = TOP_SPIN.update(image, top_box)
+                now_t = time.time()
+                if top_state["seen"] and now_t - _TOP_LOG["t"] >= 2.0:
+                    _TOP_LOG["t"] = now_t
+                    print(f"[顶部计圈] {top_state['turns']:.2f}/"
+                          f"{top_state['target']:g} 圈（红点 r={top_state['radius']:.0f}px）",
+                          flush=True)
+                if top_state["done"] and not _TOP_LOG["done"]:
+                    print(f"[顶部计圈] 到位：{top_state['turns']:.2f} 圈", flush=True)
+                _TOP_LOG["done"] = bool(top_state["done"])
+            except Exception as error:
+                print(f"[顶部计圈] 失败：{type(error).__name__}: {error}")
+                top_state = TOP_SPIN.status()
             # 阶段模型（如果有）：结果放进下行帧的预留槽，cls=阶段号、box=框。
             # 装配步骤几十毫秒才变一次，没必要每帧都推一遍：每 --stage-every 帧跑一次，
             # 中间那些帧沿用上次结果（下行帧照样带 step，树莓派那边看不出差别）。
@@ -352,6 +385,7 @@ class Handler(BaseHTTPRequestHandler):
             RECORDER.push(image)
         with LAST_LOCK:
             LAST["compass"] = compass
+            LAST["top_turns"] = top_state
             LAST.update(step=step, flags=flags, hand=hand)
         try:
             Handler.rcv_nxt = image_info["seq"]
@@ -579,6 +613,10 @@ def main() -> int:
                              "给了就每帧多跑一次，结果走下行帧预留槽")
     parser.add_argument("--stage-confs", type=float, default=0.35,
                         help="阶段模型置信度阈值")
+    parser.add_argument("--top-turns", type=float, default=2.0,
+                        help="顶部零件（top）红点转多少圈算到位，默认 2")
+    parser.add_argument("--top-ccw", action="store_true",
+                        help="顶部零件顺时针算反了时加上它（改成逆时针为正）")
     parser.add_argument("--stage-every", type=int, default=10,
                         help="阶段模型每隔几帧跑一次（默认 10：步骤变化很慢，省算力）")
     parser.add_argument("--stage-zone", type=int, nargs=4, metavar=("X", "Y", "W", "H"),
@@ -591,6 +629,12 @@ def main() -> int:
     parser.add_argument("--pace-fps", type=float, default=0.0,
                         help="强制匀速消费（0=来多少算多少）")
     args = parser.parse_args()
+
+    TOP_SPIN.target_turns = float(args.top_turns)
+    if args.top_ccw:
+        TOP_SPIN.dir_sign = -1.0
+    print(f"[顶部计圈] 目标 {TOP_SPIN.target_turns:g} 圈，"
+          f"转向 {'逆时针' if args.top_ccw else '顺时针'}为正")
 
     if not Path(args.weights).is_file():
         print(f"[错误] 找不到权重 {args.weights}")
