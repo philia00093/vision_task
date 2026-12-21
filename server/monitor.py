@@ -175,6 +175,61 @@ class Sampler:
 
 
 # ---------------------------------------------------------------- 页面
+CHOOSE = r"""<!doctype html>
+<html lang="zh"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>装配工位 · 选择计算方式</title>
+<style>
+:root{color-scheme:dark;--bg:#0a0d13;--panel:#121722;--line:#1f2733;--txt:#e6edf3;
+      --mut:#8b949e;--blue:#58a6ff;--green:#3fb950}
+*{box-sizing:border-box}
+body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;
+     background:radial-gradient(1200px 600px at 50% -20%,#141b28 0%,var(--bg) 55%);
+     color:var(--txt);font:15px/1.6 ui-sans-serif,system-ui,"Microsoft YaHei",sans-serif}
+.wrap{width:min(900px,92vw);text-align:center}
+h1{font-size:26px;margin:0 0 6px;font-weight:700;letter-spacing:1px}
+.sub{color:var(--mut);margin-bottom:34px}
+.cards{display:flex;gap:22px;justify-content:center;flex-wrap:wrap}
+.card{flex:1 1 320px;max-width:400px;background:var(--panel);border:1px solid var(--line);
+      border-radius:16px;padding:30px 26px;cursor:pointer;transition:.15s;text-align:left}
+.card:hover{border-color:var(--blue);transform:translateY(-2px)}
+.card h2{margin:0 0 8px;font-size:20px}
+.card p{margin:0;color:var(--mut);font-size:13px}
+.tag{display:inline-block;font-size:12px;padding:2px 8px;border-radius:999px;margin-bottom:12px}
+.server .tag{background:rgba(88,166,255,.15);color:var(--blue)}
+.edge .tag{background:rgba(63,185,80,.15);color:var(--green)}
+#msg{margin-top:22px;color:var(--mut);min-height:20px}
+</style></head><body>
+<div class="wrap">
+  <h1>装配工位 · 顶部红点计圈</h1>
+  <div class="sub">先选一下：这一步放在哪一端算？</div>
+  <div class="cards">
+    <div class="card server" onclick="pick('server')">
+      <span class="tag">电脑端</span>
+      <h2>服务端算</h2>
+      <p>由识别服务器（RTX 5060）用原有算法计算，树莓派只负责显示。当前默认方式。</p>
+    </div>
+    <div class="card edge" onclick="pick('edge')">
+      <span class="tag">树莓派端</span>
+      <h2>端侧直接算</h2>
+      <p>树莓派本地计算（约 0.1 ms/帧，占单核 1% 左右），不占用电脑端。切过去 3 秒内生效。</p>
+    </div>
+  </div>
+  <div id="msg"></div>
+</div>
+<script>
+async function pick(which){
+  document.getElementById('msg').textContent = '正在切换…';
+  try{
+    const r = await (await fetch('/mode?top=' + which, {cache:'no-store'})).json();
+    if(r && r.ok){ location.href = '/monitor'; return; }
+  }catch(e){}
+  document.getElementById('msg').textContent = '切换失败：识别服务没在跑？';
+}
+</script>
+</body></html>
+"""
+
 PAGE = r"""<!doctype html>
 <html lang="zh"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
@@ -290,7 +345,8 @@ button.primary:hover{background:#2ea043}
 
 <div class="top">
   <div class="brand"><span class="dot" id="dot"></span><b>装配工位</b>
-    <span class="sep">/</span><span class="muted" id="conn">连接中…</span></div>
+    <span class="sep">/</span><span class="muted" id="conn">连接中…</span>
+    <a href="/" class="muted" style="margin-left:14px;text-decoration:none;border:1px solid #1f2733;padding:2px 10px;border-radius:999px">← 重选计算方式</a></div>
   <div class="meta">
     <span class="chip" id="cRes">—</span>
     <span class="chip" id="cFrame">第 <b>—</b> 帧</span>
@@ -671,6 +727,9 @@ class Handler(BaseHTTPRequestHandler):
         path = self.path.split("?", 1)[0].rstrip("/") or "/"
         sampler = self.sampler
         if path == "/":
+            self._send(CHOOSE.encode("utf-8"), "text/html; charset=utf-8")
+            return
+        if path in ("/monitor", "/page"):
             self._send(PAGE.encode("utf-8"), "text/html; charset=utf-8")
             return
         if path == "/frame.jpg":
