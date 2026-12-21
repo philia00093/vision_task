@@ -38,7 +38,7 @@ DETECT_ARGUMENTS = (
                                      "http=**把算力放到局域网里的电脑**（跑 infer_server.py）")),
     (("--server-url",), dict(default=DEFAULT_SERVER_URL,
                              help="http 后端：电脑上识别服务的地址，如 http://192.168.1.10:8080")),
-    (("--top-mode",), dict(choices=("server", "edge"), default="server",
+    (("--top-mode",), dict(choices=("server", "edge"), default=None,
                            help="顶部红点计圈在哪算：server=电脑端（默认），"
                                 "edge=树莓派端侧直接算（开机选择页会覆盖它）")),
     (("--draw-fps",), dict(type=float, default=20.0,

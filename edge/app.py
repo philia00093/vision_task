@@ -452,7 +452,7 @@ def main():
     side_ng_max = 0             # 本次会话里最长的一段连续装反
     # 顶部零件红点计圈：默认服务端算（老代码），监视台切到「端侧」才在树莓派算
     top_edge = EdgeTopSpin()
-    top_mode = {"where": str(getattr(args, "top_mode", "server") or "server")}
+    top_mode = {"where": str(getattr(args, "top_mode", None) or "server")}
     top_log_at = 0.0
 
     def _mode_poll():
@@ -479,12 +479,33 @@ def main():
 
     threading.Thread(target=_mode_poll, name="mode", daemon=True).start()
 
-    def _set_mode(which):
-        """树莓派屏幕上点「云端」「本地」：立刻生效，再异步通知电脑端。"""
-        top_mode["where"] = which
-        label = "本地（树莓派算）" if which == "edge" else "云端（电脑算）"
-        print(f"[模式] 顶部计圈 → {label}", flush=True)
+    def _power_watch():
+        """供电不足/过热降频时提醒一句（树莓派会从 1.8GHz 掉到 600MHz，画面立刻卡）。"""
+        last_low = None
+        while True:
+            freq = mhz = 0
+            try:
+                freq = int(Path("/sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq")
+                           .read_text().strip())
+                mhz = freq // 1000
+            except Exception:
+                pass
+            low = 0 < mhz < 1000
+            if last_low is None:
+                last_low = low
+            elif low != last_low:
+                last_low = low
+                if low:
+                    print(f"[电源] CPU 被压到 {mhz} MHz（欠压/过热降频），画面会变卡；"
+                          f"检查 5V/3A 电源和线", flush=True)
+                else:
+                    print(f"[电源] CPU 恢复 {mhz} MHz", flush=True)
+            time.sleep(20.0)
 
+    threading.Thread(target=_power_watch, name="power", daemon=True).start()
+
+    def _push_mode(which):
+        """把本端选的模式告诉电脑端（/mode）。启动时和点按钮时都走这里。"""
         def _req():
             try:
                 import urllib.request as _ur
@@ -493,6 +514,16 @@ def main():
             except Exception:
                 pass
         threading.Thread(target=_req, daemon=True).start()
+
+    if getattr(args, "top_mode", None):      # 开机选择页选了模式：先告诉服务端
+        _push_mode(top_mode["where"])
+
+    def _set_mode(which):
+        """树莓派屏幕上点「云端」「本地」：立刻生效，再异步通知电脑端。"""
+        top_mode["where"] = which
+        label = "本地（树莓派算）" if which == "edge" else "云端（电脑算）"
+        print(f"[模式] 顶部计圈 → {label}", flush=True)
+        _push_mode(which)
 
     last_reconnect = 0.0        # 上次尝试重连识别服务的时间
     prof_body = prof_draw = 0.0  # 主循环体 / 画屏 累计耗时（定位帧率瓶颈用）
