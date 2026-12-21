@@ -452,7 +452,7 @@ def main():
     side_ng_max = 0             # 本次会话里最长的一段连续装反
     # 顶部零件红点计圈：默认服务端算（老代码），监视台切到「端侧」才在树莓派算
     top_edge = EdgeTopSpin()
-    top_mode = {"where": "server"}
+    top_mode = {"where": str(getattr(args, "top_mode", "server") or "server")}
     top_log_at = 0.0
 
     def _mode_poll():

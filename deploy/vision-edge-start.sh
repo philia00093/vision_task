@@ -43,7 +43,16 @@ done
 echo "[edge] 服务端 → http://$SERVER:$PORT"
 
 cd /home/wzk/vision_task || exit 1
+
+# ---- 开机选择页：点「云端」或「本地」，再跑对应的识别程序 ----
+rm -f /tmp/edge_top_mode
+/usr/bin/python3 -u edge/launcher.py --server "http://$SERVER:$PORT" --timeout 120 \
+    || echo "[edge] 选择页异常，按默认云端继续"
+TOP_MODE=$(cat /tmp/edge_top_mode 2>/dev/null || echo server)
+echo "[edge] 顶部计圈模式：$TOP_MODE"
+
 exec /usr/bin/python3 -u edge/run_edge.py \
+    --top-mode "$TOP_MODE" \
     --backend auto --mode 1280x960 --layout none --buffersize 4 --fps 30 --loop-fps 30 \
     --dark-v-max 120 \
     --fb /dev/fb0 --fb-mode fit --line-width 3 \
