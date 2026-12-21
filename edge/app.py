@@ -21,6 +21,7 @@ from edge.constants import CAPTURE_SPECS, DEFAULT_TRAY_MIN_FILL, DEFAULT_YOLO_WE
 from edge.defects import (AreaChecker, bright_area, compass_side, find_part,
                           measure_part)
 from edge.screen_rec import ScreenRecorder
+from edge.top_spin_edge import EdgeTopSpin
 from edge.drawing import (_measure_label, draw_area_verdict, draw_detection, draw_hint_panel, draw_machine_state,
                           row_y,
                           draw_overlay, draw_stage, draw_trail, draw_zone,
@@ -449,6 +450,32 @@ def main():
     side_ng_streak = 0          # 罗盘当前连续装反帧数
     area_ng_max = 0             # 本次会话里最长的一段连续不合格
     side_ng_max = 0             # 本次会话里最长的一段连续装反
+    # 顶部零件红点计圈：默认服务端算（老代码），监视台切到「端侧」才在树莓派算
+    top_edge = EdgeTopSpin()
+    top_mode = {"where": "server"}
+    top_log_at = 0.0
+
+    def _mode_poll():
+        """每 3 秒问一次电脑端：顶部计圈现在放哪算（/mode）。"""
+        last = None
+        while True:
+            try:
+                import urllib.request as _ur
+                url = (args.server_url or "").rstrip("/") + "/mode"
+                with _ur.urlopen(url, timeout=3) as _resp:
+                    _data = json.loads(_resp.read().decode("utf-8"))
+                where = str(_data.get("top_mode") or "server")
+                if where != last:
+                    last = where
+                    top_mode["where"] = where
+                    label = "端侧（树莓派算）" if where == "edge" else "服务端（电脑算）"
+                    print(f"[模式] 顶部计圈 → {label}", flush=True)
+            except Exception:
+                pass
+            time.sleep(3.0)
+
+    threading.Thread(target=_mode_poll, name="mode", daemon=True).start()
+
     last_reconnect = 0.0        # 上次尝试重连识别服务的时间
     prof_body = prof_draw = 0.0  # 主循环体 / 画屏 累计耗时（定位帧率瓶颈用）
     draw_interval = (1.0 / float(args.draw_fps)) if float(args.draw_fps) > 0 else 0.0
@@ -778,6 +805,20 @@ def main():
                                 side_log_at, side_log_label = now_s, label
                                 print(f"[罗盘] {'正面' if label == 'front' else '反面'}"
                                       f"（环状得分 {ratio:.2f}）", flush=True)
+
+                # ---- 顶部零件红点计圈（端侧模式才算；服务端模式由电脑算）----
+                if top_mode["where"] == "edge":
+                    top_box = next((d["box"] for d in detections
+                                    if d["name"] == "top" and not d.get("predicted")),
+                                   None)
+                    if top_box is not None:
+                        st_top = top_edge.update(view, top_box)
+                        now_top = time.time()
+                        if st_top["seen"] and now_top - top_log_at >= 2.0:
+                            top_log_at = now_top
+                            print(f"[顶部计圈]（端侧）{st_top['turns']:.2f}/"
+                                  f"{st_top['target']:g} 圈（红点 r={st_top['radius']:.0f}px，"
+                                  f"耗时 {st_top['cost_ms']:.2f} ms）", flush=True)
 
                 # ---- 触摸按钮 + 支撑杆计转（本机逻辑，不走网络）----
                     if touch is not None and screw is not None:

@@ -160,6 +160,16 @@ class Sampler:
         except Exception as error:
             return 502, json.dumps({"ok": False, "error": str(error)}).encode("utf-8")
 
+    def forward_get(self, path: str) -> tuple[int, bytes]:
+        """GET 转发给上游（/mode 这类开关用）。"""
+        try:
+            with urllib.request.urlopen(self.upstream + path, timeout=5) as response:
+                return response.status, response.read()
+        except urllib.error.HTTPError as error:
+            return error.code, error.read()
+        except Exception as error:
+            return 502, json.dumps({"ok": False, "error": str(error)}).encode("utf-8")
+
     def close(self) -> None:
         self._stop.set()
 
@@ -327,6 +337,15 @@ button.primary:hover{background:#2ea043}
       <div class="metric"><span>帧龄</span><b id="mAge">–<em>s</em></b></div>
       <div class="metric"><span>接收帧率</span><b id="mFps">–<em>fps</em></b></div>
       <div class="metric"><span>拉取往返</span><b id="mFetch">–<em>ms</em></b></div>
+    </section>
+
+    <section class="panel mode">
+      <div class="label">顶部红点计圈：在哪算</div>
+      <div class="chips">
+        <button class="chipBtn" id="btnModeServer">服务端</button>
+        <button class="chipBtn" id="btnModeEdge">端侧</button>
+      </div>
+      <div class="msg" id="modeMsg">—</div>
     </section>
 
     <section class="panel save">
@@ -508,6 +527,7 @@ function renderState(stats) {
 /* ---------------- 主循环 ---------------- */
 let ticking = false;
 async function tick() {
+  refreshMode();
   if (ticking) return;          // 上一轮还没回来就跳过，避免请求叠起来
   ticking = true;
   try {
@@ -544,6 +564,32 @@ function toggleBoxes() {
   $('btnBoxes').classList.toggle('on', showBoxes);
   if (lastBmp && !paused) drawFrame(lastBmp, (lastStats && lastStats.state) || {});
 }
+
+async function setMode(which) {
+  try {
+    const r = await (await fetch('/mode?top=' + which, {cache: 'no-store'})).json();
+    if (r && r.ok) {
+      document.getElementById('modeMsg').textContent =
+        '当前：' + (r.top_mode === 'edge' ? '端侧（树莓派算）' : '服务端（电脑算）');
+    }
+  } catch (e) {}
+}
+
+async function refreshMode() {
+  try {
+    const r = await (await fetch('/mode', {cache: 'no-store'})).json();
+    if (!r || !r.ok) return;
+    const txt = r.top_mode === 'edge' ? '端侧（树莓派算）' : '服务端（电脑算）';
+    const tt = r.top_turns || {};
+    document.getElementById('modeMsg').textContent =
+      '当前：' + txt + ' · 圈数 ' + (tt.turns ?? 0).toFixed(2) + '/' + (tt.target ?? 2);
+    document.getElementById('btnModeServer').classList.toggle('on', r.top_mode !== 'edge');
+    document.getElementById('btnModeEdge').classList.toggle('on', r.top_mode === 'edge');
+  } catch (e) {}
+}
+
+document.getElementById('btnModeServer').onclick = () => setMode('server');
+document.getElementById('btnModeEdge').onclick = () => setMode('edge');
 
 async function save(label) {
   const msg = $('saveMsg');
@@ -613,6 +659,12 @@ class Handler(BaseHTTPRequestHandler):
             status, body = self.sampler.forward("/save" + suffix)
             self._send(body, "application/json; charset=utf-8", status)
             return
+        if path == "/mode":
+            query = self.path.split("?", 1)
+            suffix = "?" + query[1] if len(query) > 1 else ""
+            status, body = self.sampler.forward_get("/mode" + suffix)
+            self._send(body, "application/json; charset=utf-8", status)
+            return
         self._send(b"not found", "text/plain; charset=utf-8", 404)
 
     def do_GET(self):                                       # noqa: N802
@@ -632,6 +684,12 @@ class Handler(BaseHTTPRequestHandler):
             query = self.path.split("?", 1)
             suffix = "?" + query[1] if len(query) > 1 else ""
             status, body = self.sampler.forward("/save" + suffix)
+            self._send(body, "application/json; charset=utf-8", status)
+            return
+        if path == "/mode":
+            query = self.path.split("?", 1)
+            suffix = "?" + query[1] if len(query) > 1 else ""
+            status, body = self.sampler.forward_get("/mode" + suffix)
             self._send(body, "application/json; charset=utf-8", status)
             return
         if path == "/stats":

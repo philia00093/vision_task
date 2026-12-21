@@ -180,6 +180,7 @@ class Handler(BaseHTTPRequestHandler):
                            "step": LAST["step"], "flags": list(LAST["flags"]),
                            "hand": LAST["hand"], "compass": LAST.get("compass"),
                            "top_turns": LAST.get("top_turns"),
+                           "top_mode": STATE.get("top_mode", "server"),
                            "age": (round(time.time() - LAST["time"], 3)
                                    if LAST["time"] else None),
                            "queue": (Handler.pipeline.stats()
@@ -209,6 +210,17 @@ class Handler(BaseHTTPRequestHandler):
                         "points": (last[0].get("points") or []) if last else [],
                         "cost_ms": round(HANDS.get("cost_ms", 0.0), 1),
                         "hits": HANDS.get("hits", 0)})
+            return
+        if path == "/mode":                               # 顶部计圈放在哪算：server / edge
+            query = urllib.parse.parse_qs(self.path.split("?", 1)[1]) \
+                if "?" in self.path else {}
+            which = (query.get("top") or [None])[0]
+            if which in ("server", "edge"):
+                STATE["top_mode"] = which
+                print(f"[模式] 顶部计圈 → {'服务端' if which == 'server' else '端侧'}"
+                      f"（{which}）", flush=True)
+            self._send({"ok": True, "top_mode": STATE.get("top_mode", "server"),
+                        "top_turns": TOP_SPIN.status()})
             return
         if path == "/turns":                              # 顶部零件圈数：status / reset
             query = urllib.parse.parse_qs(self.path.split("?", 1)[1]) \
@@ -354,7 +366,11 @@ class Handler(BaseHTTPRequestHandler):
                 names = STATE.get("names") or {}
                 top_box = next((item[:4] for item in boxes
                                 if names.get(int(item[4])) == "top"), None)
-                top_state = TOP_SPIN.update(image, top_box)
+                if STATE.get("top_mode", "server") == "server":
+                    top_state = TOP_SPIN.update(image, top_box)
+                else:                     # 端侧直接算：服务端不算，只报当前模式
+                    top_state = TOP_SPIN.status()
+                    top_state["mode"] = "edge"
                 now_t = time.time()
                 if top_state["seen"] and now_t - _TOP_LOG["t"] >= 2.0:
                     _TOP_LOG["t"] = now_t
@@ -613,6 +629,9 @@ def main() -> int:
                              "给了就每帧多跑一次，结果走下行帧预留槽")
     parser.add_argument("--stage-confs", type=float, default=0.35,
                         help="阶段模型置信度阈值")
+    parser.add_argument("--top-mode", choices=("server", "edge"), default="server",
+                        help="顶部红点计圈在哪算：server=电脑端（默认，老代码），"
+                             "edge=树莓派端侧直接算")
     parser.add_argument("--top-turns", type=float, default=2.0,
                         help="顶部零件（top）红点转多少圈算到位，默认 2")
     parser.add_argument("--top-ccw", action="store_true",
@@ -630,6 +649,9 @@ def main() -> int:
                         help="强制匀速消费（0=来多少算多少）")
     args = parser.parse_args()
 
+    STATE["top_mode"] = args.top_mode
+    print(f"[模式] 顶部计圈 → "
+          f"{'服务端' if args.top_mode == 'server' else '端侧'}（{args.top_mode}）")
     TOP_SPIN.target_turns = float(args.top_turns)
     if args.top_ccw:
         TOP_SPIN.dir_sign = -1.0
