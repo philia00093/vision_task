@@ -64,7 +64,14 @@ def layout(width: int, height: int) -> dict:
     button_reset = (button_finish[0] - reset_w - 6, y_btn, reset_w, button_h)
     button_start = (button_reset[0] - start_w - 6, y_btn, start_w, button_h)
     button = button_start
+    # 面板顶部一行："计圈  0.0  [云端][本地]" —— 两个模式选项
+    mode_y = top + 38
+    mode_w, mode_h = 56, 34
+    mode_x2 = panel[0] + panel[2] - 10
+    top_local = (mode_x2 - mode_w, mode_y, mode_w, mode_h)
+    top_cloud = (mode_x2 - mode_w * 2 - 4, mode_y, mode_w, mode_h)
     return {"video": video, "panel": panel, "bottom": bottom,
+            "top_cloud": top_cloud, "top_local": top_local,
             "button": button, "button_reset": button_reset,
             "button_start": button_start, "button_finish": button_finish,
             "button_judge": button_judge, "button_record": button_record,
@@ -107,9 +114,27 @@ def draw(canvas, info: dict, font_big=None, font_small=None) -> None:
     cv2.putText(canvas, "STATUS", (px + 12, py + 24), cv2.FONT_HERSHEY_SIMPLEX,
                 0.55, CYAN, 1, cv2.LINE_AA)
     cv2.line(canvas, (px + 10, py + 32), (px + pw - 10, py + 32), LINE, 1, cv2.LINE_AA)
+    # ---- 顶部一行：计圈模式（云端 / 本地）+ 圈数 ----
+    mode_top = info.get("top_mode") or "server"
+    turns = info.get("top_turns")
+    target = info.get("top_target") or 2.0
+    cloud_rect = lay["top_cloud"]
+    local_rect = lay["top_local"]
+    from edge.drawing import draw_text_box as _dtb
+    _chip(canvas, "计圈", px + 10, py + 42, DIM, font_small, bg=PANEL)
+    for rect, name, active in ((cloud_rect, "云端", mode_top != "edge"),
+                               (local_rect, "本地", mode_top == "edge")):
+        x0, y0, w0, h0 = rect
+        cv2.rectangle(canvas, (x0, y0), (x0 + w0, y0 + h0), PANEL, -1)
+        cv2.rectangle(canvas, (x0, y0), (x0 + w0, y0 + h0),
+                      CYAN if active else LINE, 2 if active else 1, cv2.LINE_AA)
+        _dtb(canvas, name, x0 + w0 // 2 + 2, y0 + 2,
+             WHITE if active else DIM, font=font_small, pad=2, right=True, bg=PANEL)
+    cv2.line(canvas, (px + 10, py + 78), (px + pw - 10, py + 78), LINE, 1, cv2.LINE_AA)
+
     rows = info.get("rows") or []
-    row_h = min(66, max(34, (ph - 92) // max(len(rows), 1)))
-    ry = py + 42
+    row_h = min(60, max(30, (ph - 130) // max(len(rows), 1)))
+    ry = py + 86
     for name, value in rows:
         _chip(canvas, name, px + 12, ry + 4, DIM, font_small, bg=PANEL)
         _chip(canvas, value, px + pw - 12, ry + 2, WHITE, font_small, right=True, bg=PANEL)

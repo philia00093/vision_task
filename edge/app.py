@@ -464,6 +464,9 @@ def main():
                 url = (args.server_url or "").rstrip("/") + "/mode"
                 with _ur.urlopen(url, timeout=3) as _resp:
                     _data = json.loads(_resp.read().decode("utf-8"))
+                _tt = _data.get("top_turns") or {}
+                top_mode["turns"] = float(_tt.get("turns") or 0.0)
+                top_mode["target"] = float(_tt.get("target") or 2.0)
                 where = str(_data.get("top_mode") or "server")
                 if where != last:
                     last = where
@@ -475,6 +478,21 @@ def main():
             time.sleep(3.0)
 
     threading.Thread(target=_mode_poll, name="mode", daemon=True).start()
+
+    def _set_mode(which):
+        """树莓派屏幕上点「云端」「本地」：立刻生效，再异步通知电脑端。"""
+        top_mode["where"] = which
+        label = "本地（树莓派算）" if which == "edge" else "云端（电脑算）"
+        print(f"[模式] 顶部计圈 → {label}", flush=True)
+
+        def _req():
+            try:
+                import urllib.request as _ur
+                url = (args.server_url or "").rstrip("/") + f"/mode?top={which}"
+                _ur.urlopen(url, timeout=3).read()
+            except Exception:
+                pass
+        threading.Thread(target=_req, daemon=True).start()
 
     last_reconnect = 0.0        # 上次尝试重连识别服务的时间
     prof_body = prof_draw = 0.0  # 主循环体 / 画屏 累计耗时（定位帧率瓶颈用）
@@ -840,9 +858,19 @@ def main():
                         ax_r2, ay_r2 = ax_r + aw_r, ay_r + ah_r
                         qx_r, qy_r, qw_r, qh_r = _lay["button_qc"]
                         qx_r2, qy_r2 = qx_r + qw_r, qy_r + qh_r
+                        cx1, cy1, cw_, ch_ = _lay["top_cloud"]
+                        lx1, ly1, lw_, lh_ = _lay["top_local"]
+                        cx2, cy2 = cx1 + cw_, cy1 + ch_
+                        lx2, ly2 = lx1 + lw_, ly1 + lh_
                         screw_rect = (bx1, by1, bx2, by2)  # 兼容旧变量
                         for tx, ty, pressed in touch.poll():
                             if not pressed:
+                                continue
+                            if cx1 <= tx <= cx2 and cy1 <= ty <= cy2:
+                                _set_mode("server")
+                                continue
+                            if lx1 <= tx <= lx2 and ly1 <= ty <= ly2:
+                                _set_mode("edge")
                                 continue
                             if rx1 <= tx <= rx2 and ry1 <= ty <= ry2:
                                 if area_check is not None:
@@ -1475,6 +1503,11 @@ def main():
                         hud_rows.append(("圈数",
                                          (f"{screw.turns:.2f} / {screw.min_turns:g}"
                                           if screw.state != "idle" else "—")))
+                    top_now = (top_edge.turns if top_mode["where"] == "edge"
+                               else float(top_mode.get("turns") or 0.0))
+                    top_target = (top_edge.target_turns if top_mode["where"] == "edge"
+                                  else float(top_mode.get("target") or 2.0))
+                    hud_rows.append(("顶部计圈", f"{top_now:.2f} / {top_target:g}"))
                     if overall_verdict:
                         hud_rows.append(("判定", overall_verdict))
                     hud_step = ("待识别" if stage_result is None
@@ -1591,6 +1624,13 @@ def main():
                                 "recording": recording,
                                 "reset_all_rect": lay["button_reset_all"],
                                 "qc_rect": lay["button_qc"],
+                                "top_mode": top_mode["where"],
+                                "top_turns": (top_edge.turns
+                                              if top_mode["where"] == "edge"
+                                              else top_mode.get("turns")),
+                                "top_target": (top_edge.target_turns
+                                               if top_mode["where"] == "edge"
+                                               else top_mode.get("target", 2.0)),
                                 "footer": f"{fps_now:.0f} fps   net {_rtt:.0f} ms"}
                     _t_draw = time.perf_counter()
                     fb_screen.show(annotate, area=lay["video"], bg=hud.BG,
