@@ -32,7 +32,7 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from edge.drawing import draw_text_box, load_cjk_font          # noqa: E402
-from edge.framebuffer import FbWriter                          # noqa: E402
+from edge.framebuffer import FbWriter, WindowScreen            # noqa: E402
 from edge.touch import TouchReader                             # noqa: E402
 
 BG = (255, 255, 255)
@@ -79,11 +79,20 @@ def build_page(width: int, height: int):
     card(rects["server"], "云端", "识别服务器算", "server")
     card(rects["edge"], "本地", "树莓派端侧算", "edge")
 
-    foot = "点一下按钮开始（触摸屏）"
+    # 退出程序按钮（底部居中）
+    exit_rect = ((width - 220) // 2, height - 96, 220, 52)
+    ex, ey, ew, eh = exit_rect
+    cv2.rectangle(page, (ex, ey), (ex + ew, ey + eh), BG, -1)
+    cv2.rectangle(page, (ex, ey), (ex + ew, ey + eh), LINE, 2)
+    label = "退出程序"
+    lw = _text_width(label, font_sub)
+    draw_text_box(page, label, ex + (ew + lw) // 2, ey + 10, DIM, font=font_sub,
+                  right=True, pad=0, bg=BG)
+    foot = "点卡片开始 · 点「退出程序」关闭"
     fw = _text_width(foot, font_sub)
-    draw_text_box(page, foot, (width + fw) // 2, height - 60, DIM,
+    draw_text_box(page, foot, (width + fw) // 2, height - 140, DIM,
                   font=font_sub, right=True, pad=0, bg=BG)
-    return page, rects
+    return page, rects, exit_rect
 
 
 def _text_width(text: str, font) -> int:
@@ -129,52 +138,82 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="开机选择页：云端 / 本地")
     parser.add_argument("--fb", default="/dev/fb0")
     parser.add_argument("--touch", default="/dev/input/event0")
+    parser.add_argument("--window", action="store_true",
+                        help="桌面窗口模式（装了桌面环境时用）：画到窗口里，鼠标/触摸都能点")
     parser.add_argument("--server", default="", help="识别服务地址，选完顺手通知 /mode")
     parser.add_argument("--default", choices=("server", "edge"), default="server")
     parser.add_argument("--timeout", type=float, default=0.0, help="0=一直等用户点")
     parser.add_argument("--no-touch", action="store_true", help="不看触摸屏，直接选默认")
     args = parser.parse_args()
 
-    fb = FbWriter(args.fb, mode="fit")
-    width, height = fb.width, fb.height
-    page, rects = build_page(width, height)
-    fb.show(page)
-
-    mode = args.default
+    source = None                 # 事件来源：触摸屏（窗口模式和 framebuffer 都用它）
+    if args.window:
+        screen = WindowScreen(1024, 600, title="装配工位 · 选择模式")
+        width, height = screen.width, screen.height
+    else:
+        screen = FbWriter(args.fb, mode="fit")
+        width, height = screen.width, screen.height
     if not args.no_touch:
         touch = TouchReader(args.touch, width, height)
-        started = time.time()
-        picked = None
         if touch.start():
+            source = touch
             print(f"[选择页] 等待点击（触摸屏 {args.touch}）", flush=True)
-            while True:
-                for tx, ty, pressed in touch.poll():
-                    print(f"[选择页] 触摸 {tx},{ty} {'按下' if pressed else '抬起'}",
-                          flush=True)
-                    if not pressed:
-                        continue
-                    for name, (x, y, w, h) in rects.items():
-                        if x <= tx <= x + w and y <= ty <= y + h:
-                            picked = name
-                            break
-                    if picked:
-                        break
-                if picked:
-                    break
-                if args.timeout > 0 and time.time() - started >= args.timeout:
-                    break
-                time.sleep(0.03)
-            touch.close()
         else:
-            print(f"[选择页] 没有触摸屏（{touch.error}），用默认 {args.default}", flush=True)
+            print(f"[选择页] 没有触摸屏（{touch.error}），用默认 {args.default}",
+                  flush=True)
+    if source is None and not args.window:
+        print("[选择页] 没有输入设备，直接按默认走", flush=True)
+
+    page, rects, exit_rect = build_page(width, height)
+    screen.show(page)
+
+    mode = args.default
+    picked = None
+    started = time.time()
+    while True:
+        if args.window:
+            screen.show(page)                     # 泵一下窗口事件（waitKey）
+            if getattr(screen, "closed", False):
+                print("[选择页] 窗口被关闭 → 退出程序", flush=True)
+                Path(MODE_FILE).write_text("exit", encoding="utf-8")
+                screen.close()
+                return 0
+        events = source.poll() if source is not None else []
+        if args.window and getattr(screen, "closed", False):
+            Path(MODE_FILE).write_text("exit", encoding="utf-8")
+            screen.close()
+            return 0
+        for tx, ty, pressed in events:
+            print(f"[选择页] 触摸 {tx},{ty} {'按下' if pressed else '抬起'}", flush=True)
+            if not pressed:
+                continue
+            ex, ey, ew, eh = exit_rect
+            if ex <= tx <= ex + ew and ey <= ty <= ey + eh:
+                Path(MODE_FILE).write_text("exit", encoding="utf-8")
+                print("[选择页] 点了「退出程序」", flush=True)
+                screen.close()
+                return 0
+            for name, (x, y, w, h) in rects.items():
+                if x <= tx <= x + w and y <= ty <= y + h:
+                    picked = name
+                    break
+            if picked:
+                break
         if picked:
-            mode = picked
+            break
+        if args.timeout > 0 and time.time() - started >= args.timeout:
+            break
+        if not args.window:
+            time.sleep(0.03)
+
+    if picked:
+        mode = picked
     Path(MODE_FILE).write_text(mode, encoding="utf-8")
     # 立刻换一屏"正在启动"，别让用户对着原页面等（服务端发现要几秒）
-    _show_starting(fb, width, height, mode)
+    _show_starting(screen, width, height, mode)
     if mode == "server":              # 选本地就完全不碰服务器（无依赖）
         notify_server(args.server, mode)
-    fb.close()
+    screen.close()
     print(f"[选择页] 已选：{'本地（树莓派算）' if mode == 'edge' else '云端（电脑算）'}"
           f" → {MODE_FILE}", flush=True)
     return 0

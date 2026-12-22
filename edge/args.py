@@ -276,6 +276,9 @@ def build_parser():
                              "同一个节拍，帧率不再忽快忽慢")
     parser.add_argument("--roi-px", type=int, nargs=4, metavar=("X", "Y", "W", "H"),
                         help="标出识别区域（像素，缩放前坐标）")
+    parser.add_argument("--window", action="store_true",
+                        help="桌面窗口模式：把 HUD 合成到 1024x600 窗口里（有标题栏/关闭按钮），"
+                             "代替 framebuffer；树莓派装了桌面环境时用")
     parser.add_argument("--no-window", action="store_true",
                         help="不开预览窗口（树莓派/Docker 无显示器时用；配合 --save 定期存图）")
     parser.add_argument("--fb", default=None, metavar="DEV",

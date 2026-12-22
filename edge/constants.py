@@ -11,7 +11,10 @@ import cv2
 WINDOW = "Right Eye View"
 
 BACKENDS = {"auto": cv2.CAP_ANY, "dshow": cv2.CAP_DSHOW,
-            "msmf": getattr(cv2, "CAP_MSMF", cv2.CAP_ANY)}
+            "msmf": getattr(cv2, "CAP_MSMF", cv2.CAP_ANY),
+            # 有 X 桌面时 cv2.CAP_ANY 会走 GStreamer，OpenCV 4.6 在 Pi 上打不开相机；
+            # 显式选 v4l2 就没这个问题
+            "v4l2": getattr(cv2, "CAP_V4L2", cv2.CAP_ANY)}
 
 CANDIDATE_MODES = [(2560, 960, 30), (2560, 720, 60), (1280, 960, 60), (1280, 720, 60),
                    (960, 960, 60), (1280, 480, 60), (640, 480, 60)]

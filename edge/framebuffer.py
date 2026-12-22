@@ -39,6 +39,37 @@ def _read_pair(path: Path, default: tuple[int, int]) -> tuple[int, int]:
         return default
 
 
+def compose_screen(frame, width, height, area=None, bg=None, overlay=None):
+    """把一帧（任意尺寸）合成到整块屏幕：画面缩进 area，其余留给 HUD。"""
+    frame = None if frame is None else frame
+    if frame is None or frame.size == 0:
+        screen = np.zeros((height, width, 3), np.uint8)
+        if bg is not None:
+            screen[:] = bg
+    elif area is None and overlay is None:
+        screen = cv2.resize(frame, (width, height), interpolation=cv2.INTER_LINEAR)
+    else:
+        screen = np.zeros((height, width, 3), np.uint8)
+        if bg is not None:
+            screen[:] = bg
+        x, y, w, h = area if area is not None else (0, 0, width, height)
+        if bg is not None:
+            cv2.rectangle(screen, (x, y), (x + w, y + h), (0, 0, 0), -1)
+        fh, fw = frame.shape[:2]
+        scale = min(w / fw, h / fh)
+        nw, nh = max(1, int(round(fw * scale))), max(1, int(round(fh * scale)))
+        view = cv2.resize(frame, (nw, nh), interpolation=cv2.INTER_LINEAR)
+        x += (w - nw) // 2
+        y += (h - nh) // 2
+        screen[y:y + nh, x:x + nw] = view
+    if overlay is not None:
+        try:
+            overlay(screen)
+        except Exception as error:
+            print(f"[HUD] 画失败：{type(error).__name__}: {error}", flush=True)
+    return screen
+
+
 class FbWriter:
     """一个 framebuffer 显示器。`show()` 每帧调用一次。"""
 
@@ -112,35 +143,13 @@ class FbWriter:
 
     # ------------------------------------------------------------ 对外
     def show(self, frame, overlay=None, area=None, bg=None) -> None:
-        """显示一帧（BGR，任意尺寸）。
-
-        area 给了就把画面缩进这块屏幕矩形（其余地方黑着，留给 HUD）；
-        overlay(canvas) 在写入前调用，可以按**屏幕分辨率**画 HUD（字更大更清晰）。
-        """
+        """显示一帧（BGR，任意尺寸）。"""
         if frame is None or frame.size == 0:
             return
-        frame = self._rotate(frame)
+        screen = compose_screen(self._rotate(frame), self.width, self.height,
+                                area=area, bg=bg, overlay=overlay)
         if area is None and overlay is None:
-            screen = self._fit(frame)
-        else:
-            screen = np.zeros((self.height, self.width, 3), np.uint8)
-            if bg is not None:
-                screen[:] = bg
-            x, y, w, h = area if area is not None else (0, 0, self.width, self.height)
-            if bg is not None:                 # 画面区留黑，免得淡蓝底透进画面边缘
-                cv2.rectangle(screen, (x, y), (x + w, y + h), (0, 0, 0), -1)
-            fh, fw = frame.shape[:2]
-            scale = min(w / fw, h / fh)
-            nw, nh = max(1, int(round(fw * scale))), max(1, int(round(fh * scale)))
-            view = cv2.resize(frame, (nw, nh), interpolation=cv2.INTER_LINEAR)
-            x += (w - nw) // 2
-            y += (h - nh) // 2
-            screen[y:y + nh, x:x + nw] = view
-        if overlay is not None:
-            try:
-                overlay(screen)
-            except Exception as error:
-                print(f"[HUD] 画失败：{type(error).__name__}: {error}", flush=True)
+            screen = self._fit(self._rotate(frame))
         data = self._encode(screen)
         os.pwrite(self.fd, data, 0)
         self.frames += 1
@@ -169,3 +178,78 @@ if __name__ == "__main__":
         print("退出")
     finally:
         writer.close()
+
+
+class WindowScreen:
+    """桌面窗口版屏幕：接口和 FbWriter 一样（width/height/show/close），
+    但画到一个 cv2.imshow 窗口里（有标题栏和关闭按钮），鼠标/触摸事件用 poll() 取。
+
+    树莓派装桌面环境后用它代替 /dev/fb0：窗口可以拖、可以最小化、点 X 关闭。
+    """
+
+    def __init__(self, width: int = 1024, height: int = 600,
+                 title: str = "装配工位", fullscreen: bool = False):
+        self.width = int(width)
+        self.height = int(height)
+        self.title = str(title)
+        self.frames = 0
+        self.closed = False
+        self._events: list[tuple[int, int, bool]] = []
+        flag = cv2.WINDOW_NORMAL
+        if hasattr(cv2, "WINDOW_GUI_NORMAL"):
+            flag |= cv2.WINDOW_GUI_NORMAL          # 去掉 Qt 自带的缩放工具条
+        cv2.namedWindow(self.title, flag)
+        # 屏幕只有 1024x600，窗口加上标题栏/桌面顶栏要留点余量，别让内容被顶栏挡住
+        cv2.resizeWindow(self.title, int(self.width * 0.88), int(self.height * 0.88))
+        if fullscreen:
+            cv2.setWindowProperty(self.title, cv2.WND_PROP_FULLSCREEN,
+                                  cv2.WINDOW_FULLSCREEN)
+        self._mouse_hooked = False
+
+    def describe(self) -> str:
+        return f"{self.width}x{self.height} 窗口（{self.title}）"
+
+    def _on_mouse(self, event, x, y, flags, param):
+        if event not in (cv2.EVENT_LBUTTONDOWN, cv2.EVENT_LBUTTONUP):
+            return
+        # 窗口可能被缩放：把窗口坐标换算回画布坐标
+        try:
+            _rx, _ry, rw, rh = cv2.getWindowImageRect(self.title)
+            if rw > 0 and rh > 0:
+                x = int(x * self.width / rw)
+                y = int(y * self.height / rh)
+        except Exception:
+            pass
+        self._events.append((int(x), int(y), event == cv2.EVENT_LBUTTONDOWN))
+        if len(self._events) > 32:
+            del self._events[:len(self._events) - 32]
+
+    def poll(self):
+        events, self._events = self._events, []
+        return events
+
+    def show(self, frame, overlay=None, area=None, bg=None) -> None:
+        screen = compose_screen(frame, self.width, self.height,
+                                area=area, bg=bg, overlay=overlay)
+        cv2.imshow(self.title, screen)
+        if not self._mouse_hooked:      # Qt 后端必须先有窗口才能挂鼠标回调
+            try:
+                cv2.setMouseCallback(self.title, self._on_mouse)
+            except Exception:
+                pass
+            self._mouse_hooked = True
+        key = cv2.waitKey(1) & 0xFF
+        if key in (ord("q"), 27):
+            self.closed = True
+        try:
+            if cv2.getWindowProperty(self.title, cv2.WND_PROP_VISIBLE) < 1:
+                self.closed = True
+        except Exception:
+            self.closed = True
+        self.frames += 1
+
+    def close(self) -> None:
+        try:
+            cv2.destroyWindow(self.title)
+        except Exception:
+            pass

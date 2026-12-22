@@ -27,7 +27,7 @@ from edge.drawing import (_measure_label, draw_area_verdict, draw_detection, dra
                           draw_overlay, draw_stage, draw_trail, draw_zone,
                           draw_text_box, load_cjk_font)
 from edge import hud
-from edge.framebuffer import FbWriter
+from edge.framebuffer import FbWriter, WindowScreen
 from edge.grabber import FrameGrabber
 from edge.hand import HandFeed, draw_keypoints
 from edge.imaging import contours_to_boxes, prepare_detect_input, save_image, take_right
@@ -370,7 +370,8 @@ def main():
     print(f"项目根目录：{ROOT}")
     print(f"输出目录  ：{save_dir}")
     show_window = ((not args.snapshot) and (not args.no_window)
-                   and not is_image and hasattr(cv2, "imshow") and not args.fb)
+                   and not is_image and hasattr(cv2, "imshow") and not args.fb
+                   and not getattr(args, "window", False))
     if show_window:
         cv2.namedWindow(WINDOW, cv2.WINDOW_NORMAL)
     elif args.fb:
@@ -380,8 +381,13 @@ def main():
 
     # 外接屏（framebuffer）：树莓派 Lite 没装 X，cv2.imshow 不可用，直接把画面写 /dev/fb0
     fb_screen = FbWriter(args.fb, mode=args.fb_mode, rotate=args.fb_rotate) if args.fb else None
+    win_screen = None
+    if fb_screen is None and getattr(args, "window", False):
+        win_screen = WindowScreen(1024, 600, title="装配工位")
+        print(f"          屏幕 {win_screen.describe()}")
     if fb_screen is not None:
         print(f"          屏幕 {fb_screen.describe()}")
+    screen_out = fb_screen if fb_screen is not None else win_screen
 
     # ---- 手部关键点：优先用电脑端 MediaPipe 的 21 点（5Hz 拉取，不影响主链路）----
     if not args.no_hand and args.infer_backend == "http" and args.server_url:
@@ -412,8 +418,8 @@ def main():
     else:
         print("支撑杆计转：**偏心运动模式**（帧间差 + 半径加权，不用任何标记）")
     if not args.no_touch:
-        scr_w = fb_screen.width if fb_screen is not None else 1024
-        scr_h = fb_screen.height if fb_screen is not None else 600
+        scr_w = screen_out.width if screen_out is not None else 1024
+        scr_h = screen_out.height if screen_out is not None else 600
         touch = TouchReader(device=args.touch_dev, width=scr_w, height=scr_h)
         if touch.start():
             print(f"触摸屏：{args.touch_dev} | 原始 x{touch.raw_x_range} y{touch.raw_y_range}"
@@ -889,6 +895,8 @@ def main():
                         ax_r2, ay_r2 = ax_r + aw_r, ay_r + ah_r
                         qx_r, qy_r, qw_r, qh_r = _lay["button_qc"]
                         qx_r2, qy_r2 = qx_r + qw_r, qy_r + qh_r
+                        ex1, ey1, ew_, eh_ = _lay["button_exit"]
+                        ex2, ey2 = ex1 + ew_, ey1 + eh_
                         cx1, cy1, cw_, ch_ = _lay["top_cloud"]
                         lx1, ly1, lw_, lh_ = _lay["top_local"]
                         cx2, cy2 = cx1 + cw_, cy1 + ch_
@@ -897,6 +905,9 @@ def main():
                         for tx, ty, pressed in touch.poll():
                             if not pressed:
                                 continue
+                            if (ex1 <= tx <= ex2 and ey1 <= ty <= ey2):
+                                print("[退出] 点了「退出」", flush=True)
+                                raise SystemExit(0)
                             if cx1 <= tx <= cx2 and cy1 <= ty <= cy2:
                                 _set_mode("server")
                                 continue
@@ -1638,7 +1649,7 @@ def main():
 
                 draw_due = (draw_interval <= 0.0
                             or time.time() - last_draw_ts >= draw_interval)
-                if fb_screen is not None and draw_due:
+                if screen_out is not None and draw_due:
                     last_draw_ts = time.time()
                     lay = hud.layout(scr_w, scr_h)
                     _rtt = (tracker_parts.runner.remote.round_trip_ms
@@ -1655,6 +1666,7 @@ def main():
                                 "recording": recording,
                                 "reset_all_rect": lay["button_reset_all"],
                                 "qc_rect": lay["button_qc"],
+                                "exit_rect": lay["button_exit"],
                                 "top_mode": top_mode["where"],
                                 "top_turns": (top_edge.turns
                                               if top_mode["where"] == "edge"
@@ -1664,14 +1676,17 @@ def main():
                                                else top_mode.get("target", 2.0)),
                                 "footer": f"{fps_now:.0f} fps   net {_rtt:.0f} ms"}
                     _t_draw = time.perf_counter()
-                    fb_screen.show(annotate, area=lay["video"], bg=hud.BG,
+                    screen_out.show(annotate, area=lay["video"], bg=hud.BG,
                                    overlay=lambda canvas, _i=hud_info: hud.draw(
                                        canvas, _i, hud_big, hud_small))
                     prof_draw += time.perf_counter() - _t_draw
                     keys_pressed = 255
-                elif fb_screen is not None:
+                elif screen_out is not None:
                     keys_pressed = 255
-                elif show_window:
+                if screen_out is not None and getattr(screen_out, "closed", False):
+                    print("[退出] 窗口已关闭", flush=True)
+                    break
+                if screen_out is None and show_window:
                     cv2.imshow(WINDOW, annotate)
                     key = cv2.waitKey(1) & 0xFF
                     keys_pressed = key                        # 下一帧开头消费，用于采集/退出
@@ -1705,5 +1720,7 @@ def main():
             cv2.destroyAllWindows()
         if fb_screen is not None:
             fb_screen.close()                             # framebuffer 用完要还回去
+        if win_screen is not None:
+            win_screen.close()
         if capture_enabled:
             print(deck.summary())

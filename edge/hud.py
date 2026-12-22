@@ -64,6 +64,9 @@ def layout(width: int, height: int) -> dict:
     button_reset = (button_finish[0] - reset_w - 6, y_btn, reset_w, button_h)
     button_start = (button_reset[0] - start_w - 6, y_btn, start_w, button_h)
     button = button_start
+    # 「退出程序」按钮：放在「开始」左边（和底部一排同高）
+    exit_w = 64
+    button_exit = (button_start[0] - exit_w - 6, y_btn, exit_w, button_h)
     # 面板顶部一行："计圈  0.0  [云端][本地]" —— 两个模式选项
     mode_y = top + 38
     mode_w, mode_h = 56, 34
@@ -71,7 +74,7 @@ def layout(width: int, height: int) -> dict:
     top_local = (mode_x2 - mode_w, mode_y, mode_w, mode_h)
     top_cloud = (mode_x2 - mode_w * 2 - 4, mode_y, mode_w, mode_h)
     return {"video": video, "panel": panel, "bottom": bottom,
-            "top_cloud": top_cloud, "top_local": top_local,
+            "top_cloud": top_cloud, "top_local": top_local, "button_exit": button_exit,
             "button": button, "button_reset": button_reset,
             "button_start": button_start, "button_finish": button_finish,
             "button_judge": button_judge, "button_record": button_record,
@@ -190,3 +193,4 @@ def draw(canvas, info: dict, font_big=None, font_small=None) -> None:
     _small_button(info.get("record_rect"), "停止" if recording else "录制", recording)
     _small_button(info.get("reset_all_rect"), "重置", True)
     _small_button(info.get("qc_rect"), "质检", True)
+    _small_button(info.get("exit_rect"), "退出", False)
