@@ -32,7 +32,7 @@ DETECT_ARGUMENTS = (
                                 help="每多少帧量一次料盘遮挡（取料/装配状态不需要每帧判）")),
     (("--zone-width",), dict(type=int, default=DEFAULT_ZONE_WIDTH,
                              help="料盘掩码的计算宽度（0=原分辨率；Pi 上建议 640，省 CPU）")),
-    (("--infer-backend",), dict(choices=("ultralytics", "onnx", "http"),
+    (("--infer-backend",), dict(choices=("ultralytics", "onnx", "ort", "http"),
                                 default=DEFAULT_INFER_BACKEND,
                                 help="推理后端：ultralytics=本机 torch；onnx=本机 cv2.dnn；"
                                      "http=**把算力放到局域网里的电脑**（跑 infer_server.py）")),

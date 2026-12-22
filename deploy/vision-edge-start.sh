@@ -16,10 +16,19 @@ TOP_MODE=$(cat /tmp/edge_top_mode 2>/dev/null || echo server)
 echo "[edge] 顶部计圈模式：$TOP_MODE"
 
 if [ "$TOP_MODE" = "edge" ]; then
-    echo "[edge] 本地模式：跑 edge/run_local.py（离线，不连服务器）"
-    exec /usr/bin/python3 -u edge/run_local.py --camera 0 --backend auto \
-        --width 1280 --height 960 --fps 30 --fourcc MJPG \
-        --fb /dev/fb0 --top-turns 2
+    echo "[edge] 本地模式：同一个 run_edge.py，检测/计圈全在树莓派算（不连服务器）"
+    exec /home/wzk/ortenv/bin/python -u edge/run_edge.py \
+        --top-mode edge \
+        --backend auto --mode 1280x960 --layout none --buffersize 4 --fps 30 --loop-fps 30 \
+        --dark-v-max 120 \
+        --fb /dev/fb0 --fb-mode fit --line-width 3 \
+        --no-window --no-capture \
+        --infer-backend ort --yolo-weights models/best_v2_320.onnx --yolo-imgsz 320 \
+        --yolo-interval 6 --upload-crop 180 150 900 500 \
+        --result-hold 2.0 --zone-interval 20 --zone-width 640 \
+        --stage-period 0.5 --stage-window 1.0 --angle-step 4 --stage-size 48 \
+        --screw-stop 1.2 --screw-mode dot --rod-roi 280 250 280 280 \
+        --rod-log /tmp/rod_track.jsonl --draw-fps 12
 fi
 
 # ---- 第二步（只云端走）：找服务端 ----

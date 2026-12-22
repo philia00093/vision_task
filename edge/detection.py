@@ -493,6 +493,7 @@ class YoloRunner:
         self.window = max(1, int(window))       # 滑动窗口（服务端 /health 会再确认一次）
         self.model = None
         self.net = None
+        self.ort = None             # onnxruntime session（后端 ort：树莓派本地跑用）
         self.remote: RemoteRunner | None = None
         self.names: dict[int, str] = {}
         self.error = ""
@@ -502,7 +503,8 @@ class YoloRunner:
     def ready(self) -> bool:
         if self.remote is not None:
             return self.remote.ready
-        return self.model is not None or self.net is not None
+        return (self.model is not None or self.net is not None
+                or self.ort is not None)
 
     def _load(self):
         if self.backend == "http":
@@ -518,6 +520,8 @@ class YoloRunner:
                 self.error = self.remote.error
         elif self.backend == "onnx":
             self._load_onnx()
+        elif self.backend == "ort":
+            self._load_ort()
         else:
             self._load_ultralytics()
 
@@ -562,6 +566,8 @@ class YoloRunner:
         """
         if self.remote is not None:
             return self.remote.detect(frame)
+        if self.ort is not None:
+            return self._detect_ort(frame)
         if self.net is not None:
             return self._detect_onnx(frame)
         if self.model is not None:
@@ -607,6 +613,77 @@ class YoloRunner:
         clss = boxes.cls.cpu().numpy().astype(int)
         return [(float(b[0]), float(b[1]), float(b[2]), float(b[3]), int(c), float(p))
                 for b, c, p in zip(xyxy, clss, confs)]
+
+    def _load_ort(self):
+        """onnxruntime（树莓派上 cv2.dnn 读不进的模型用它，最快）."""
+        if not Path(self.weights).is_file():
+            self.error = f"找不到 ONNX 模型 {self.weights}"
+            return
+        try:
+            import onnxruntime as ort
+        except Exception as error:
+            self.error = f"没装 onnxruntime（{error}）"
+            return
+        try:
+            options = ort.SessionOptions()
+            options.intra_op_num_threads = 4
+            self.ort = ort.InferenceSession(str(self.weights), options,
+                                            providers=["CPUExecutionProvider"])
+            self.ort_input = self.ort.get_inputs()[0].name
+        except Exception as error:
+            self.error = f"onnxruntime 读模型失败（{error}）"
+            self.ort = None
+            return
+        self.names = {index: name for index, name in enumerate(DEFAULT_PART_NAMES)}
+
+    def _detect_ort(self, frame) -> list[tuple]:
+        """onnxruntime 推理：与 _detect_onnx 同样的 letterbox 和 NMS。"""
+        height, width = frame.shape[:2]
+        size = self.imgsz
+        scale = min(size / float(width), size / float(height))
+        new_w, new_h = int(round(width * scale)), int(round(height * scale))
+        resized = cv2.resize(frame, (new_w, new_h))
+        canvas = np.full((size, size, 3), 114, np.uint8)
+        dx, dy = (size - new_w) // 2, (size - new_h) // 2
+        canvas[dy:dy + new_h, dx:dx + new_w] = resized
+        blob = cv2.dnn.blobFromImage(canvas, 1 / 255.0, (size, size),
+                                     swapRB=True, crop=False)
+        pred = np.squeeze(np.asarray(self.ort.run(None, {self.ort_input: blob})[0]))
+        if pred.ndim != 2:
+            raise RuntimeError(f"不认识的 ONNX 输出形状 {pred.shape}")
+        if pred.shape[0] < pred.shape[1]:
+            pred = pred.T
+        expected = 4 + len(self.names)
+        if pred.shape[1] == 6:                    # end-to-end：x1,y1,x2,y2,conf,cls（已 NMS）
+            out = []
+            for row in pred:
+                x1, y1, x2, y2, score, cls = row
+                if score < self.conf:
+                    continue
+                out.append(((x1 - dx) / scale, (y1 - dy) / scale,
+                            (x2 - dx) / scale, (y2 - dy) / scale,
+                            int(cls), float(score)))
+            return out
+        if pred.shape[1] != expected:
+            raise RuntimeError(f"ONNX 输出形状 {pred.shape} 不认识（期望列 {expected}）")
+        cx, cy, bw, bh = pred[:, 0], pred[:, 1], pred[:, 2], pred[:, 3]
+        scores = pred[:, 4:]
+        cls_ids = scores.argmax(1)
+        best = scores[np.arange(len(scores)), cls_ids]
+        keep = best >= self.conf
+        if not np.any(keep):
+            return []
+        rects = np.stack([cx - bw / 2, cy - bh / 2, bw, bh], 1)[keep]
+        scores_kept = best[keep]
+        classes_kept = cls_ids[keep]
+        indices = cv2.dnn.NMSBoxes(rects.tolist(), scores_kept.tolist(), self.conf, self.iou)
+        out = []
+        for index in np.array(indices).flatten():
+            x, y, w, h = rects[index]
+            out.append(((x - dx) / scale, (y - dy) / scale,
+                        (x + w - dx) / scale, (y + h - dy) / scale,
+                        int(classes_kept[index]), float(scores_kept[index])))
+        return out
 
     def _detect_onnx(self, frame) -> list[tuple]:
         """ONNX 推理：自己 letterbox、自己 NMS，不依赖 ultralytics/torch。"""
