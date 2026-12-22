@@ -132,6 +132,8 @@ def main() -> int:
             print(f"[选择页] 等待点击（触摸屏 {args.touch}）", flush=True)
             while True:
                 for tx, ty, pressed in touch.poll():
+                    print(f"[选择页] 触摸 {tx},{ty} {'按下' if pressed else '抬起'}",
+                          flush=True)
                     if not pressed:
                         continue
                     for name, (x, y, w, h) in rects.items():

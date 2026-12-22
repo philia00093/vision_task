@@ -10,7 +10,7 @@ cd /home/wzk/vision_task || exit 1
 
 # ---- 第一步：选择页（不等服务器，本地模式零延迟）----
 rm -f /tmp/edge_top_mode
-/usr/bin/python3 -u edge/launcher.py --timeout 120 \
+/usr/bin/python3 -u edge/launcher.py \
     || echo "[edge] 选择页异常，按默认云端继续"
 TOP_MODE=$(cat /tmp/edge_top_mode 2>/dev/null || echo server)
 echo "[edge] 顶部计圈模式：$TOP_MODE"
