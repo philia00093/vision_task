@@ -91,10 +91,10 @@ def main() -> int:
             frames += 1
             st = spin.update_auto(frame)
 
-            if touch is not None:
+            if touch is not None and time.time() - started >= 1.5:
                 for _x, _y, pressed in touch.poll():
-                    if pressed:                 # 点一下 → 退回开机选择页
-                        print("[本地] 点击屏幕：退回选择页", flush=True)
+                    if pressed and _hit_back(_x, _y, width, height):
+                        print("[本地] 点了「返回选择页」", flush=True)
                         return 0
 
             if time.time() - last_draw < period:
@@ -137,6 +137,16 @@ def main() -> int:
         fb.close()
 
 
+def _back_rect(width: int, height: int):
+    """「返回选择页」按钮的矩形（屏幕坐标），触摸命中和画图共用。"""
+    return (width - 210, height - 62, 180, 40)
+
+
+def _hit_back(x: int, y: int, width: int, height: int) -> bool:
+    bx, by, bw, bh = _back_rect(width, height)
+    return bx <= x <= bx + bw and by <= y <= by + bh
+
+
 def _draw_local_hud(canvas, info, font_title, font_big, font_small) -> None:
     """本地模式的简版 HUD：左上模式、右上圈数、底部提示。"""
     height, width = canvas.shape[:2]
@@ -165,8 +175,13 @@ def _draw_local_hud(canvas, info, font_title, font_big, font_small) -> None:
                   box[1] + 76, hud.DIM, font=font_small, right=True, pad=0, bg=hud.BG)
 
     foot = f"{info.get('fps', 0):.0f} fps   红点 {'有' if info.get('seen') else '无'}" \
-           f"   {info.get('cost_ms', 0):.1f} ms   点屏幕返回选择页"
+           f"   {info.get('cost_ms', 0):.1f} ms"
     draw_text_box(canvas, foot, 28, height - 46, hud.DIM, font=font_small, pad=0, bg=hud.BG)
+    bx, by, bw, bh = _back_rect(width, height)
+    cv2.rectangle(canvas, (bx, by), (bx + bw, by + bh), hud.BG, -1)
+    cv2.rectangle(canvas, (bx, by), (bx + bw, by + bh), hud.CYAN, 2)
+    draw_text_box(canvas, "返回选择页", bx + bw // 2 + 26, by + 2, hud.WHITE,
+                  font=font_small, right=True, pad=0, bg=hud.BG)
 
 
 if __name__ == "__main__":
