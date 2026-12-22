@@ -96,6 +96,23 @@ def _text_width(text: str, font) -> int:
         return len(text) * 20
 
 
+def _show_starting(fb, width: int, height: int, mode: str) -> None:
+    """点完之后先换一屏，告诉用户已经点到了、正在启动哪个程序。"""
+    page = np.full((height, width, 3), BG, np.uint8)
+    cv2.rectangle(page, (0, 0), (width - 1, height - 1), LINE, 2)
+    font_big = load_cjk_font(44)
+    font_sub = load_cjk_font(24)
+    text = "正在启动 · 云端（电脑端算）" if mode == "server" else "正在启动 · 本地（树莓派算）"
+    tw = _text_width(text, font_big)
+    draw_text_box(page, text, (width + tw) // 2, height // 2 - 40, CYAN,
+                  font=font_big, right=True, pad=0, bg=BG)
+    sub = "连接识别服务…" if mode == "server" else "离线运行，不连服务器"
+    sw = _text_width(sub, font_sub)
+    draw_text_box(page, sub, (width + sw) // 2, height // 2 + 40, DIM,
+                  font=font_sub, right=True, pad=0, bg=BG)
+    fb.show(page)
+
+
 def notify_server(server: str, mode: str) -> None:
     """顺手告诉电脑端当前模式（失败无所谓，识别程序还会再同步一次）。"""
     if not server:
@@ -153,6 +170,8 @@ def main() -> int:
         if picked:
             mode = picked
     Path(MODE_FILE).write_text(mode, encoding="utf-8")
+    # 立刻换一屏"正在启动"，别让用户对着原页面等（服务端发现要几秒）
+    _show_starting(fb, width, height, mode)
     if mode == "server":              # 选本地就完全不碰服务器（无依赖）
         notify_server(args.server, mode)
     fb.close()

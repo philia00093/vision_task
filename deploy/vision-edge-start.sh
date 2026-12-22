@@ -26,16 +26,19 @@ fi
 # mDNS 名 → 固定 IP → 扫本网段（手机热点会整段换网段）
 probe() { timeout 2 bash -c "exec 3<>/dev/tcp/$1/$PORT" 2>/dev/null; }
 
+LAST_IP_FILE="/home/wzk/.vision_server_ip"
 SERVER=""
 for attempt in $(seq 1 10); do
     cands=()
+    last=$(cat "$LAST_IP_FILE" 2>/dev/null)
+    [[ -n "$last" ]] && cands+=("$last")
     ip=$(getent ahostsv4 "$HOST" 2>/dev/null | awk 'NR==1{print $1}')
     [[ -n "$ip" && "$ip" != 127.* ]] && cands+=("$ip")
     cands+=("$FIXED")
     for c in "${cands[@]}"; do
         if probe "$c"; then SERVER="$c"; break 2; fi
     done
-    if [[ $attempt -ge 2 && -z "$SERVER" ]]; then
+    if [[ -z "$SERVER" ]]; then
         MYIP=$(hostname -I | awk '{print $1}')
         PREFIX=${MYIP%.*}
         if [[ "$PREFIX" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
@@ -57,6 +60,7 @@ for attempt in $(seq 1 10); do
 done
 [ -z "$SERVER" ] && { echo "[edge] 放弃，按 $FIXED 硬连"; SERVER="$FIXED"; }
 echo "[edge] 服务端 → http://$SERVER:$PORT"
+echo "$SERVER" > "$LAST_IP_FILE" 2>/dev/null || true
 
 # 云端模式：顺手把模式告诉电脑端（3 秒内生效；老代码那边按服务端模式算）
 curl -s -m 2 -o /dev/null "http://$SERVER:$PORT/mode?top=server" || true
