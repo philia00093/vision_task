@@ -73,6 +73,7 @@ class EdgeTopSpin:
         self.lost = 0
         self.seen = False
         self.cost_ms = 0.0            # 最近一次耗时（给它自己留证据）
+        self.points: list = []        # 最近轨迹点（本地模式拟合圆心用）
 
     # ------------------------------------------------------------ 读数
     @property
@@ -102,6 +103,7 @@ class EdgeTopSpin:
         self.hits = self.lost = 0
         self.seen = False
         self.dot = None
+        self.points = []
 
     # ------------------------------------------------------------ 每帧
     def update(self, image, box, now: float | None = None) -> dict:
@@ -189,3 +191,118 @@ class EdgeTopSpin:
         self.last_angle = angle
         self.last_time = now
         return self.status()
+
+    # ------------------------------------------------------------ 不依赖服务器
+    def update_auto(self, image, roi=None, now: float | None = None) -> dict:
+        """本地模式用：**不用服务器给的框**，自己找红点、自己拟合转轴。
+
+        · 在 ROI（不给就整幅）里找红色连通块，挑最像"红点"的那个：
+          面积在 min~max 之间、离上一次的点最近；
+        · 转轴：用最近轨迹点做最小二乘圆拟合（点不够就用轨迹重心）；
+        · 角度解缠累加和 update() 完全一样。
+        代价：整幅 1280×960 降到 320×240 再找红点，约 1~2 ms/帧。
+        """
+        now = time.time() if now is None else float(now)
+        if image is None:
+            self.lost += 1
+            self.seen = False
+            return self.status()
+        if now - self.last_run < self.period:
+            return self.status()
+        self.last_run = now
+
+        height, width = image.shape[:2]
+        if roi is not None:
+            x0, y0, x1, y1 = [int(v) for v in roi]
+        else:
+            x0, y0, x1, y1 = 0, 0, width, height
+        crop = image[max(0, y0):min(height, y1), max(0, x0):min(width, x1)]
+        if crop.size == 0:
+            self.lost += 1
+            self.seen = False
+            return self.status()
+
+        t0 = time.perf_counter()
+        scale = min(1.0, 320.0 / float(max(crop.shape[:2])))
+        small = (cv2.resize(crop, None, fx=scale, fy=scale,
+                            interpolation=cv2.INTER_AREA) if scale < 1.0 else crop)
+        hsv = cv2.cvtColor(small, cv2.COLOR_BGR2HSV)
+        mask = cv2.inRange(hsv, RED_LO, RED_HI) | cv2.inRange(hsv, RED_LO2, RED_HI2)
+        count, _labels, stats, centroids = cv2.connectedComponentsWithStats(mask, 8)
+        best = None
+        best_score = 1e18
+        min_area = max(2, int(self.min_red_area * scale * scale))
+        for index in range(1, count):
+            area = float(stats[index, cv2.CC_STAT_AREA])
+            if area < min_area:
+                continue
+            cx, cy = centroids[index]
+            gx, gy = x0 + cx / scale, y0 + cy / scale
+            if self.dot is not None:                      # 优先接着上一个点
+                dist = (gx - self.dot[0]) ** 2 + (gy - self.dot[1]) ** 2
+            else:
+                dist = 0.0
+            if dist < best_score:
+                best_score, best = dist, (gx, gy)
+        self.cost_ms = (time.perf_counter() - t0) * 1000.0
+
+        if best is None:
+            self.lost += 1
+            self.seen = False
+            self.last_angle = None
+            return self.status()
+        self.seen = True
+        self.hits += 1
+        self.dot = best
+        self.points.append(best)
+        if len(self.points) >= 8:
+            fitted = _fit_circle(list(self.points)[-40:])
+            if fitted is not None:
+                self.center = fitted
+        if self.center is None:
+            xs = [p[0] for p in self.points]
+            ys = [p[1] for p in self.points]
+            self.center = (sum(xs) / len(xs), sum(ys) / len(ys))
+
+        dx, dy = best[0] - self.center[0], best[1] - self.center[1]
+        self.radius = math.hypot(dx, dy)
+        if self.radius < self.min_radius:
+            self.last_angle = None
+            self.last_time = now
+            return self.status()
+        angle = math.atan2(dy, dx)
+        if self.last_angle is not None and self.last_time is not None:
+            delta = angle - self.last_angle
+            delta = (delta + math.pi) % (2.0 * math.pi) - math.pi
+            dt = now - self.last_time
+            if 0.0 < dt <= self.gap_seconds and abs(delta) <= self.jump_rad:
+                if delta * self.dir_sign >= 0:
+                    self.total_rad += abs(delta)
+                else:
+                    self.loose_rad += abs(delta)
+        self.last_angle = angle
+        self.last_time = now
+        return self.status()
+
+
+
+def _fit_circle(points):
+    """最小二乘圆拟合（Kasa 法）。点太少/共线返回 None。"""
+    n = len(points)
+    if n < 3:
+        return None
+    xs = np.array([p[0] for p in points], float)
+    ys = np.array([p[1] for p in points], float)
+    a = np.column_stack([2.0 * xs, 2.0 * ys, np.ones(n)])
+    b = xs * xs + ys * ys
+    try:
+        sol, *_ = np.linalg.lstsq(a, b, rcond=None)
+    except Exception:
+        return None
+    cx, cy, c = float(sol[0]), float(sol[1]), float(sol[2])
+    if not np.isfinite(cx) or not np.isfinite(cy):
+        return None
+    radius = math.sqrt(max(c + cx * cx + cy * cy, 0.0))
+    if radius < 3.0 or radius > 400.0:      # 离谱的拟合结果不要
+        return None
+    return (cx, cy)

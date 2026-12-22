@@ -151,7 +151,8 @@ def main() -> int:
         if picked:
             mode = picked
     Path(MODE_FILE).write_text(mode, encoding="utf-8")
-    notify_server(args.server, mode)
+    if mode == "server":              # 选本地就完全不碰服务器（无依赖）
+        notify_server(args.server, mode)
     fb.close()
     print(f"[选择页] 已选：{'本地（树莓派算）' if mode == 'edge' else '云端（电脑算）'}"
           f" → {MODE_FILE}", flush=True)

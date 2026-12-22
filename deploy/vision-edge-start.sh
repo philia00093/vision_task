@@ -1,12 +1,29 @@
 #!/bin/bash
-# 安装位置：/usr/local/sbin/vision-edge-start.sh（deploy_pi.sh 里安装）
-# 树莓派末端：相机 + 区域 + 阶段，YOLO 在电脑上
+# 树莓派末端：**开机先出选择页**（云端 / 本地），选了再跑对应的程序
+#   本地 → edge/run_local.py （离线，不连服务器，一个包都不发）
+#   云端 → edge/run_edge.py  （连电脑端识别服务，老代码）
 HOST="wzk-Legion-Y9000P-IAX10.local"
 FIXED="10.173.185.158"
 PORT="8080"
 
-# 找服务端：mDNS 名 → 固定 IP → 扫本网段
-# （手机热点重启会整段换网段，比如 10.234.244.x → 10.173.185.x，只写死 IP 就不通了）
+cd /home/wzk/vision_task || exit 1
+
+# ---- 第一步：选择页（不等服务器，本地模式零延迟）----
+rm -f /tmp/edge_top_mode
+/usr/bin/python3 -u edge/launcher.py --timeout 120 \
+    || echo "[edge] 选择页异常，按默认云端继续"
+TOP_MODE=$(cat /tmp/edge_top_mode 2>/dev/null || echo server)
+echo "[edge] 顶部计圈模式：$TOP_MODE"
+
+if [ "$TOP_MODE" = "edge" ]; then
+    echo "[edge] 本地模式：跑 edge/run_local.py（离线，不连服务器）"
+    exec /usr/bin/python3 -u edge/run_local.py --camera 0 --backend auto \
+        --width 1280 --height 960 --fps 30 --fourcc MJPG \
+        --fb /dev/fb0 --top-turns 2
+fi
+
+# ---- 第二步（只云端走）：找服务端 ----
+# mDNS 名 → 固定 IP → 扫本网段（手机热点会整段换网段）
 probe() { timeout 2 bash -c "exec 3<>/dev/tcp/$1/$PORT" 2>/dev/null; }
 
 SERVER=""
@@ -18,7 +35,6 @@ for attempt in $(seq 1 10); do
     for c in "${cands[@]}"; do
         if probe "$c"; then SERVER="$c"; break 2; fi
     done
-    # 最后手段：本网段并行扫 8080（约 2~3 秒）
     if [[ $attempt -ge 2 && -z "$SERVER" ]]; then
         MYIP=$(hostname -I | awk '{print $1}')
         PREFIX=${MYIP%.*}
@@ -42,14 +58,8 @@ done
 [ -z "$SERVER" ] && { echo "[edge] 放弃，按 $FIXED 硬连"; SERVER="$FIXED"; }
 echo "[edge] 服务端 → http://$SERVER:$PORT"
 
-cd /home/wzk/vision_task || exit 1
-
-# ---- 开机选择页：点「云端」或「本地」，再跑对应的识别程序 ----
-rm -f /tmp/edge_top_mode
-/usr/bin/python3 -u edge/launcher.py --server "http://$SERVER:$PORT" --timeout 120 \
-    || echo "[edge] 选择页异常，按默认云端继续"
-TOP_MODE=$(cat /tmp/edge_top_mode 2>/dev/null || echo server)
-echo "[edge] 顶部计圈模式：$TOP_MODE"
+# 云端模式：顺手把模式告诉电脑端（3 秒内生效；老代码那边按服务端模式算）
+curl -s -m 2 -o /dev/null "http://$SERVER:$PORT/mode?top=server" || true
 
 exec /usr/bin/python3 -u edge/run_edge.py \
     --top-mode "$TOP_MODE" \
