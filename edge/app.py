@@ -227,13 +227,6 @@ def main():
     green_hi = tuple(args.green_hi)
     zone_mode = args.zone_mode
     label_font = load_cjk_font(args.label_size) if detect else None
-    # 阶段标签单独大一号：屏上最要紧的就是"装到第几步"，小了根本看不清
-    stage_font = load_cjk_font(args.stage_label_size) if detect else None
-    # 结论类文字（零件完整性、装配到第几步）单独用大一号字体，屏上更醒目
-    verdict_font = load_cjk_font(args.verdict_size) if detect else None
-    # 屏幕层 HUD 用的字号（直接按屏幕分辨率渲染，比缩小的画面文字清楚）
-    hud_small = load_cjk_font(24) if detect else None
-    hud_big = load_cjk_font(34) if detect else None
     # 区域来源：--zones 手工指定 → zones.json（上次锁定的结果）→ 都没有就自动识别
     zone_file = Path(args.zones_file).expanduser() if args.zones_file else \
         ROOT / DEFAULT_ZONES_FILE
@@ -308,7 +301,6 @@ def main():
         hand_feed = None             # 电脑端 21 关键点（MediaPipe）低速拉取
         touch = None                 # 触摸屏（屏幕右下角的按钮用）
         screw = None                 # 支撑杆拧紧计转
-        screw_rect = None            # 按钮在 view 坐标里的位置
         area_check = None            # 零件面积检查（缺陷识别 1）
         side_result = None           # 罗盘正反（缺陷识别 2）
         if args.no_stage:
@@ -426,7 +418,7 @@ def main():
             print(f"触摸屏：{args.touch_dev} | 原始 x{touch.raw_x_range} y{touch.raw_y_range}"
                   f" → 屏幕 {scr_w}x{scr_h}")
         else:
-            print(f"触摸屏不可用：{touch.error}（按钮照画，但点不了）")
+            print(f"触摸屏不可用：{touch.error}" + ("，可使用鼠标" if win_screen else ""))
             touch = None
 
     # 相机取帧放进独立线程：解码 20.8ms 不再阻塞主循环（只对实时相机，视频文件要顺序读）
@@ -713,9 +705,6 @@ def main():
                 screw_gate = False
                 _zone_mat = tracker_zones.region("物料区")
                 hud_rows = []
-                hud_step = "待识别"
-                hud_done = 0
-                hud_btn_state, hud_btn_text, hud_ratio = "idle", "", 0.0
                 hud_verdict = None
                 submit_seq = 0                     # 这一帧在电脑端的帧号（没提交就是 0）
                 if detect and tracker_parts is not None:
@@ -905,45 +894,28 @@ def main():
                     overall_verdict = None
 
                 # ---- 触摸按钮 + 支撑杆计转（本机逻辑，不走网络）----
-                if touch is not None and screw is not None:
+                events = touch.poll() if touch is not None else []
+                if win_screen is not None:
+                    clicks = win_screen.poll()
+                    if not events:
+                        events = clicks
+                if events and screw is not None:
                     # 按钮画在屏幕的 HUD 上，直接用屏幕坐标判定
                     _lay = hud.layout(scr_w, scr_h)
-                    bx1, by1, bw_, bh_ = _lay["button"]
-                    bx2, by2 = bx1 + bw_, by1 + bh_
-                    rx1, ry1, rw_, rh_ = _lay["button_reset"]
-                    rx2, ry2 = rx1 + rw_, ry1 + rh_
-                    sx1, sy1, sw_, sh_ = _lay["button_start"]
-                    sx2, sy2 = sx1 + sw_, sy1 + sh_
-                    fx1, fy1, fw_, fh_ = _lay["button_finish"]
-                    fx2, fy2 = fx1 + fw_, fy1 + fh_
-                    jx1, jy1, jw_, jh_ = _lay["button_judge"]
-                    jx2, jy2 = jx1 + jw_, jy1 + jh_
-                    vx_r, vy_r, vw_r, vh_r = _lay["button_record"]
-                    vx_r2, vy_r2 = vx_r + vw_r, vy_r + vh_r
-                    ax_r, ay_r, aw_r, ah_r = _lay["button_reset_all"]
-                    ax_r2, ay_r2 = ax_r + aw_r, ay_r + ah_r
-                    qx_r, qy_r, qw_r, qh_r = _lay["button_qc"]
-                    qx_r2, qy_r2 = qx_r + qw_r, qy_r + qh_r
-                    ex1, ey1, ew_, eh_ = _lay["button_exit"]
-                    ex2, ey2 = ex1 + ew_, ey1 + eh_
-                    cx1, cy1, cw_, ch_ = _lay["top_cloud"]
-                    lx1, ly1, lw_, lh_ = _lay["top_local"]
-                    cx2, cy2 = cx1 + cw_, cy1 + ch_
-                    lx2, ly2 = lx1 + lw_, ly1 + lh_
-                    screw_rect = (bx1, by1, bx2, by2)  # 兼容旧变量
-                    for tx, ty, pressed in touch.poll():
+                    for tx, ty, pressed in events:
                         if not pressed:
                             continue
-                        if (ex1 <= tx <= ex2 and ey1 <= ty <= ey2):
+                        control = hud.hit_test(_lay, tx, ty)
+                        if control == "button_exit":
                             print("[退出] 点了「退出」", flush=True)
                             raise SystemExit(0)
-                        if cx1 <= tx <= cx2 and cy1 <= ty <= cy2:
+                        if control == "top_cloud":
                             _set_mode("server")
                             continue
-                        if lx1 <= tx <= lx2 and ly1 <= ty <= ly2:
+                        if control == "top_local":
                             _set_mode("edge")
                             continue
-                        if rx1 <= tx <= rx2 and ry1 <= ty <= ry2:
+                        if control == "button_reset":
                             if area_check is not None:
                                 integrity_locked = overall_verdict = None
                                 area_frames.clear()
@@ -951,7 +923,7 @@ def main():
                                 print(f"[缺陷] 请放置合格标准件，采集 {args.part_calib} 帧",
                                       flush=True)
                             continue
-                        if sx1 <= tx <= sx2 and sy1 <= ty <= sy2:
+                        if control == "button_start":
                             if not screw_gate:
                                 print(f"[螺丝] 料盘上：{sorted(tray_names) or '空'}，"
                                       f"计圈条件：支撑杆已拿走、罗盘还在料盘",
@@ -964,7 +936,7 @@ def main():
                                 print("[螺丝] 开始装配：统计圈数，目标 ≥ "
                                       f"{screw.min_turns:g} 圈", flush=True)
                             continue
-                        if qx_r <= tx <= qx_r2 and qy_r <= ty <= qy_r2:
+                        if control == "button_qc":
                             # 完整性检验结束：把当前结论锁下来（一按就出结果）
                             if (area_check is not None and area_check.calibrated
                                     and area_check.ok is not None):
@@ -978,7 +950,7 @@ def main():
                                 print("[质检] 还没测到完整性（罗盘不在料盘或刚重置）",
                                       flush=True)
                             continue
-                        if ax_r <= tx <= ax_r2 and ay_r <= ty <= ay_r2:
+                        if control == "button_reset_all":
                             # 一键回到初始状态
                             generation += 1
                             wake_poll.set()
@@ -1014,7 +986,7 @@ def main():
                             print("[重置] 已回到初始状态（步骤 0、保留标准件标定、"
                                   "计圈清零）", flush=True)
                             continue
-                        if vx_r <= tx <= vx_r2 and vy_r <= ty <= vy_r2:
+                        if control == "button_record":
                             # 录的是**屏幕本身**：画面 + 检测框 + 面板 + 按钮
                             if recording or screen_rec.running:
                                 recording = False
@@ -1026,7 +998,7 @@ def main():
                                 import threading as _th
                                 _th.Thread(target=_rec_start, daemon=True).start()
                             continue
-                        if jx1 <= tx <= jx2 and jy1 <= ty <= jy2:
+                        if control == "button_judge":
                             stage_num = stage_number(stage_result)
                             if tracker_parts is not None and stage_num >= 3:
                                 label = check_tray("step3", detections, tracker_parts.names, _zone_mat)
@@ -1057,7 +1029,7 @@ def main():
                                 print("[判定] 合格：完整性、罗盘、步骤和两处计圈均已通过",
                                       flush=True)
                             continue
-                        if fx1 <= tx <= fx2 and fy1 <= ty <= fy2:
+                        if control == "button_finish":
                             if screw.running:
                                 if args.screw_mode == "confirm":
                                     screw.confirm_done()
@@ -1290,8 +1262,9 @@ def main():
                             ax, ay, aw, ah = assembly_rect
                             if ax <= cx_ <= ax + aw and ay <= cy_ <= ay + ah:
                                 continue
+                        part_name = hud.PART_NAMES.get(det["name"], det["name"])
                         draw_detection(view, det["box"],
-                                       f"{det['name']} {det['conf']:.2f}", PART_COLOR,
+                                       f"{part_name}  {det['conf']:.2f}", PART_COLOR,
                                        font=label_font, thickness=args.line_width,
                                        top_margin=status_height)
                     # 面积判定写在右上角（不画框，不挡零件）
@@ -1416,23 +1389,6 @@ def main():
                     hud_rows.append(("顶部计圈", top_text))
                     if overall_verdict:
                         hud_rows.append(("判定", overall_verdict))
-                    hud_step = ("待识别" if stage_result is None
-                                or stage_result.get("label") == "unknown"
-                                else stage_result["label"])
-                    if hud_step == "待识别" and assembled_step > 0:
-                        hud_step = f"第 {assembled_step} 步"
-                    hud_done = max(assembled_step, stage_num if stage_num > 0 else 0)
-                    if screw is not None:
-                        hud_btn_state = screw.state
-                        hud_btn_text = {
-                            "idle": "开始装配支撑杆",
-                            "running": "结束并结算",
-                            "ok": "已合格",
-                            "ng": "不合格",
-                        }.get(screw.state, "开始")
-                        hud_ratio = min(1.0, max(0.0, screw.turns / max(screw.min_turns, 1e-6)))
-                    else:
-                        hud_btn_state, hud_btn_text, hud_ratio = "idle", "", 0.0
 
                 # ---- 数据采集：数字键或按钮点击 ----                # ---- 数据采集：数字键或按钮点击 ----
                 # 默认存**干净帧**（没有区域框/零件框/状态栏/按钮），这样误识别的框不会被
@@ -1519,30 +1475,24 @@ def main():
                     _rtt = (tracker_parts.runner.remote.round_trip_ms
                             if tracker_parts is not None
                             and tracker_parts.runner.remote is not None else 0.0)
-                    hud_info = {"rows": hud_rows, "step": hud_step, "done": hud_done,
-                                "btn_state": hud_btn_state, "btn_text": hud_btn_text,
-                                "ratio": hud_ratio, "verdict": hud_verdict,
-                                "reset_rect": lay["button_reset"],
-                                "start_rect": lay["button_start"],
-                                "finish_rect": lay["button_finish"],
-                                "judge_rect": lay["button_judge"],
-                                "record_rect": lay["button_record"],
-                                "recording": recording,
-                                "reset_all_rect": lay["button_reset_all"],
-                                "qc_rect": lay["button_qc"],
-                                "exit_rect": lay["button_exit"],
-                                "top_mode": top_mode["where"],
+                    action, guide = hud.guidance(area_check, integrity_locked, screw, screw_gate,
+                                                 side_result, top_done, overall_verdict)
+                    hud_info = {"action": action, "guide": guide, "rows": hud_rows,
+                                "rod_turns": screw.turns, "rod_target": screw.min_turns,
+                                "btn_state": screw.state, "recording": recording,
+                                "top_mode": top_mode["where"], "can_switch": cloud,
                                 "top_turns": (top_edge.turns
                                               if top_mode["where"] == "edge"
                                               else top_mode.get("turns")),
                                 "top_target": (top_edge.target_turns
                                                if top_mode["where"] == "edge"
                                                else top_mode.get("target", 2.0)),
-                                "footer": f"{fps_now:.0f} fps   net {_rtt:.0f} ms"}
+                                "footer": f"{fps_now:.0f} FPS" + (
+                                    f"    往返 {_rtt:.0f} ms" if cloud and _rtt else "")}
                     _t_draw = time.perf_counter()
                     screen_out.show(annotate, area=lay["video"], bg=hud.BG,
                                    overlay=lambda canvas, _i=hud_info: hud.draw(
-                                       canvas, _i, hud_big, hud_small))
+                                       canvas, _i))
                     prof_draw += time.perf_counter() - _t_draw
                     keys_pressed = 255
                 elif screen_out is not None:

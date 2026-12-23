@@ -60,14 +60,13 @@ GREEN_ZONE_MIN_AREA_RATIO = 0.012   # 被当作"区域"的最小面积；比这�
 
 GREEN_MIN_FILL_RATIO = 0.55         # 外接矩形填充率下限，滤掉细长杂散色块
 
-ZONE_COLORS = [(255, 0, 0),      # 左侧：装配区（蓝）
-               (0, 0, 255)]      # 右侧：物料区（红）
+ZONE_COLORS = [(192, 224, 82), (255, 186, 137)]  # 装配区、物料区
 
 STATE_COLOR = (0, 255, 255)      # 状态文字（取料中/装配中）：黄底黑字
 
 STAGE_COLOR = (0, 220, 0)        # 阶段标签（阶段 step_3 0.87）：绿底黑字，与蓝/红区域框区分开
 
-PART_COLOR = (255, 176, 0)       # 零件框
+PART_COLOR = (130, 206, 255)       # 零件框
 
 HAND_COLOR = (255, 0, 255)       # 手部框（电脑端下发的手部识别预留位，现在通常没有）
 
@@ -135,7 +134,7 @@ CJK_FONTS = ("C:/Windows/Fonts/msyh.ttc", "C:/Windows/Fonts/simhei.ttf",
              "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
              "/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf")
 
-LABEL_FONT_SIZE = 22             # 框上标签字号（1280x960 缩到 1024x600 屏剩 0.62 倍，22→14px 才读得清）
+LABEL_FONT_SIZE = 30             # 框上标签字号（1280x960 缩到 1024x600 屏剩 0.62 倍，22→14px 才读得清）
 STAGE_FONT_SIZE = 30             # 阶段标签单独再大一号：它是屏上最要紧的信息
 
 CAPTURE_SPECS = (

@@ -82,7 +82,7 @@ def draw_text_box(image, text, x, y, color, font=None, pad=4, right=False, bg=No
         # 中文渲染不出来就打成 "?"，至少位置/数值还在。
         return _draw_ascii_label(image, text, x, y, color, pad, right)
 
-    key = (text, tuple(int(c) for c in color), font.size, bg is not None,
+    key = (text, tuple(int(c) for c in color), font.size, pad, bg is not None,
            tuple(int(c) for c in bg) if bg is not None else None)
     cached = _LABEL_CACHE.get(key)
     if cached is None:
@@ -92,8 +92,8 @@ def draw_text_box(image, text, x, y, color, font=None, pad=4, right=False, bg=No
             return image
         # 先量文字尺寸
         probe = Image.new("RGB", (8, 8))
-        left, top, right, bottom = ImageDraw.Draw(probe).textbbox((0, 0), text, font=font)
-        width, height = max(1, right - left), max(1, bottom - top)
+        left, top, bound, bottom = ImageDraw.Draw(probe).textbbox((0, 0), text, font=font)
+        width, height = max(1, bound - left), max(1, bottom - top)
         # 字的颜色按底色亮度自动选：深色底（蓝/红/绿）配白字，浅色底配黑字。
         # 以前固定黑字，蓝框上缩到 9px 就只剩一团黑块 —— 屏上看着就是"乱码"。
         if bg is not None:          # 深底 + 彩色文字（小胶囊用）
@@ -138,7 +138,7 @@ def draw_zone(image, x1, y1, x2, y2, name, color, font=None, top_margin=0, thick
     x1, y1, x2, y2 = int(x1), int(y1), int(x2), int(y2)
     cv2.rectangle(image, (x1, y1), (x2, y2), color, thickness)
 
-    label = f"{name} {x2 - x1}x{y2 - y1}"
+    label = name
     safe_top = max(int(top_margin), 2)          # 状态栏是最后画的，标签必须避开它
     label_h = _measure_label(label, font)[1] if font is not None else 30
     # 标签放框的左上角：优先框外上方，空间不够就贴框内左上角

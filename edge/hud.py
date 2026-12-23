@@ -1,196 +1,365 @@
-#!/usr/bin/env python3
-# -*- coding: utf-8 -*-
-"""屏幕级 HUD（画在 1024×600 的 framebuffer 上，不是画在 1280×960 的画面上）。
+"""装配工位屏幕。坐标使用 1024×600 设计尺寸，绘制与触摸共享布局。"""
 
-为什么单独一层
---------------
-以前所有叠加都画在 1280×960 的画面上，再由 framebuffer 整体缩到 800×600：
-字被缩小 0.62 倍，12px 的中文基本糊成一团。
-
-现在改成：画面缩进左边一块区域，HUD 直接按屏幕分辨率（1024×600）画，
-字可以放大到 30px 还清晰，边框也只是一条 1px 的线。
-
-布局（宽 W、高 H，单位屏幕像素）：
-    ┌───────────────────────────────┬──────────┐
-    │                               │  STATUS  │
-    │        画面（缩到 4:3）        │  工位     │
-    │                               │  步骤     │
-    │                               │  罗盘     │
-    │                               │  完整性   │
-    ├───────────────────────────────┴──────────┤
-    │ 进行步骤  step1   ① ② ③ ④      [按钮]     │
-    └──────────────────────────────────────────┘
-
-配色：只用蓝白（青 + 白 + 灰），不用红绿黄，保持"仪表盘"的感觉。
-"""
-
-from __future__ import annotations
+from functools import lru_cache
+from pathlib import Path
 
 import cv2
+import numpy as np
 
-# 纯白底 + 黑字（BGR）
-BG = (255, 255, 255)          # 整屏底色：纯白
-PANEL = BG
-CYAN = (192, 101, 21)         # 深蓝：边框/强调（白底上才看得清）
-WHITE = (10, 10, 10)          # 主文字：黑
-DIM = (90, 90, 90)            # 次要文字：深灰
-LINE = (200, 200, 200)        # 分隔线：浅灰
+from edge.drawing import load_cjk_font
 
 
-def layout(width: int, height: int) -> dict:
-    """算出画面区、右侧面板、底部条、按钮的矩形（屏幕坐标）。"""
-    left = 14
-    top = 12
-    gap = 12
-    panel_w = 236
-    bottom_h = 92
-    video_w = width - panel_w - gap * 3 - left
-    video_h = height - bottom_h - gap * 2 - top
-    video = (left, top, video_w, video_h)
-    panel = (left + video_w + gap, top, panel_w, video_h)
-    bottom = (left, top + video_h + gap, width - left * 2, bottom_h)
-    button_h = 58
-    # 从右往左排：结束结算 / 重置标定 / 开始装配
-    # 从右往左排：重置 / 录制 / 判定 / 结束 / 标定 / 开始
-    qc_w = 66
-    reset_all_w, rec_w, judge_w, finish_w, reset_w, start_w = 64, 72, 62, 66, 66, 76
-    x_right = bottom[0] + bottom[2] - 8
-    y_btn = bottom[1] + (bottom[3] - button_h) // 2
-    button_reset_all = (x_right - reset_all_w, y_btn, reset_all_w, button_h)
-    button_qc = (button_reset_all[0] - qc_w - 6, y_btn, qc_w, button_h)
-    button_record = (button_qc[0] - rec_w - 6, y_btn, rec_w, button_h)
-    button_judge = (button_record[0] - judge_w - 6, y_btn, judge_w, button_h)
-    button_finish = (button_judge[0] - finish_w - 6, y_btn, finish_w, button_h)
-    button_reset = (button_finish[0] - reset_w - 6, y_btn, reset_w, button_h)
-    button_start = (button_reset[0] - start_w - 6, y_btn, start_w, button_h)
-    button = button_start
-    # 「退出程序」按钮：放在「开始」左边（和底部一排同高）
-    exit_w = 64
-    button_exit = (button_start[0] - exit_w - 6, y_btn, exit_w, button_h)
-    # 面板顶部一行："计圈  0.0  [云端][本地]" —— 两个模式选项
-    mode_y = top + 38
-    mode_w, mode_h = 56, 34
-    mode_x2 = panel[0] + panel[2] - 10
-    top_local = (mode_x2 - mode_w, mode_y, mode_w, mode_h)
-    top_cloud = (mode_x2 - mode_w * 2 - 4, mode_y, mode_w, mode_h)
-    return {"video": video, "panel": panel, "bottom": bottom,
-            "top_cloud": top_cloud, "top_local": top_local, "button_exit": button_exit,
-            "button": button, "button_reset": button_reset,
-            "button_start": button_start, "button_finish": button_finish,
-            "button_judge": button_judge, "button_record": button_record,
-            "button_reset_all": button_reset_all, "button_qc": button_qc}
+def rgb(value):
+    return tuple(bytes.fromhex(value)[::-1])
 
 
-def _chip(canvas, text, x, y, color, font, right=False, pad=8, bg=None):
-    """深底文字块（直接画在屏幕上）；right=True 时 x 是右边缘。"""
-    from edge.drawing import draw_text_box       # 复用带缓存的中文渲染
-    return draw_text_box(canvas, text, x, y, color, font=font, right=right,
-                         pad=pad, bg=bg if bg is not None else PANEL)
+BG = rgb("0C121B")
+PANEL = rgb("161F2C")
+KEY = rgb("233144")
+LINE = rgb("314055")
+WHITE = rgb("F1F6FC")
+DIM = rgb("A8B8CC")
+CYAN = rgb("52E0C0")
+GLOW = rgb("133938")
+BLUE = rgb("89BAFF")
+AMBER = rgb("FFC675")
+RED = rgb("FF8585")
+DANGER = rgb("482930")
+AA = cv2.LINE_AA
+STEPS = ("底座", "支撑杆", "罗盘", "顶盖")
+PART_NAMES = dict(zip(("base", "support", "compass", "top"), STEPS))
+
+# 录制和退出与装配操作分开，避免操作中误触。
+RECTS = {
+    "video": (16, 64, 608, 456),
+    "panel": (640, 64, 368, 456),
+    "bottom": (16, 536, 992, 52),
+    "button_record": (790, 8, 108, 44),
+    "button_exit": (910, 8, 98, 44),
+    "top_cloud": (835, 167, 76, 42),
+    "top_local": (913, 167, 76, 42),
+    "button_reset": (16, 536, 129, 52),
+    "button_qc": (155, 536, 165, 52),
+    "button_start": (338, 536, 169, 52),
+    "button_finish": (517, 536, 169, 52),
+    "button_judge": (704, 536, 169, 52),
+    "button_reset_all": (883, 536, 125, 52),
+}
 
 
-def _bracket(canvas, rect, color=CYAN, size=12, thick=1):
+def rect_for(rect, width, height):
     x, y, w, h = rect
-    x2, y2 = x + w, y + h
-    for (px, py, dx, dy) in ((x, y, 1, 1), (x2, y, -1, 1), (x, y2, 1, -1), (x2, y2, -1, -1)):
-        cv2.line(canvas, (px, py), (px + dx * size, py), color, thick, cv2.LINE_AA)
-        cv2.line(canvas, (px, py), (px, py + dy * size), color, thick, cv2.LINE_AA)
+    return (
+        round(x * width / 1024),
+        round(y * height / 600),
+        round(w * width / 1024),
+        round(h * height / 600),
+    )
 
 
-def draw(canvas, info: dict, font_big=None, font_small=None) -> None:
-    """在整块屏幕画布上画 HUD。info 里的字段见 app.py 的 hud 字典。"""
-    if canvas is None or canvas.size == 0:
-        return
-    height, width = canvas.shape[:2]
-    lay = layout(width, height)
-    vx, vy, vw, vh = lay["video"]
-    px, py, pw, ph = lay["panel"]
-    bx, by, bw, bh = lay["bottom"]
-    btn = lay["button"]
+def layout(width, height):
+    result = {k: rect_for(v, width, height) for k, v in RECTS.items()}
+    result["button"] = result["button_start"]
+    return result
 
-    # 画面外框：一条蓝白细线
-    cv2.rectangle(canvas, (vx - 1, vy - 1), (vx + vw + 1, vy + vh + 1), CYAN, 1, cv2.LINE_AA)
 
-    # ---------------- 右侧面板 ----------------
-    cv2.rectangle(canvas, (px, py), (px + pw, py + ph), PANEL, -1)
-    cv2.rectangle(canvas, (px, py), (px + pw, py + ph), LINE, 1, cv2.LINE_AA)
-    _bracket(canvas, (px, py, pw, ph))
-    cv2.putText(canvas, "STATUS", (px + 12, py + 24), cv2.FONT_HERSHEY_SIMPLEX,
-                0.55, CYAN, 1, cv2.LINE_AA)
-    cv2.line(canvas, (px + 10, py + 32), (px + pw - 10, py + 32), LINE, 1, cv2.LINE_AA)
-    # ---- 顶部一行：计圈模式（云端 / 本地）+ 圈数 ----
-    mode_top = info.get("top_mode") or "server"
-    turns = info.get("top_turns")
-    target = info.get("top_target") or 2.0
-    cloud_rect = lay["top_cloud"]
-    local_rect = lay["top_local"]
-    from edge.drawing import draw_text_box as _dtb
-    _chip(canvas, "计圈", px + 10, py + 42, DIM, font_small, bg=PANEL)
-    for rect, name, active in ((cloud_rect, "云端", mode_top != "edge"),
-                               (local_rect, "本地", mode_top == "edge")):
-        x0, y0, w0, h0 = rect
-        cv2.rectangle(canvas, (x0, y0), (x0 + w0, y0 + h0), PANEL, -1)
-        cv2.rectangle(canvas, (x0, y0), (x0 + w0, y0 + h0),
-                      CYAN if active else LINE, 2 if active else 1, cv2.LINE_AA)
-        _dtb(canvas, name, x0 + w0 // 2 + 2, y0 + 2,
-             WHITE if active else DIM, font=font_small, pad=2, right=True, bg=PANEL)
-    cv2.line(canvas, (px + 10, py + 78), (px + pw - 10, py + 78), LINE, 1, cv2.LINE_AA)
+@lru_cache(maxsize=40)
+def _font(size, bold):
+    if bold:
+        for path in (
+            "C:/Windows/Fonts/msyhbd.ttc",
+            "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc",
+        ):
+            if Path(path).is_file():
+                try:
+                    from PIL import ImageFont
 
-    rows = info.get("rows") or []
-    row_h = min(60, max(30, (ph - 130) // max(len(rows), 1)))
-    ry = py + 86
-    for name, value in rows:
-        _chip(canvas, name, px + 12, ry + 4, DIM, font_small, bg=PANEL)
-        _chip(canvas, value, px + pw - 12, ry + 2, WHITE, font_small, right=True, bg=PANEL)
-        ry += row_h
+                    return ImageFont.truetype(path, size)
+                except (ImportError, OSError):
+                    pass
+    return load_cjk_font(size)
 
-    footer = info.get("footer") or ""
-    if footer:
-        cv2.line(canvas, (px + 10, py + ph - 34), (px + pw - 10, py + ph - 34),
-                 LINE, 1, cv2.LINE_AA)
-        cv2.putText(canvas, footer, (px + 12, py + ph - 12), cv2.FONT_HERSHEY_SIMPLEX,
-                    0.5, DIM, 1, cv2.LINE_AA)
 
-    # ---------------- 底部条 ----------------
-    cv2.rectangle(canvas, (bx, by), (bx + bw, by + bh), PANEL, -1)
-    cv2.rectangle(canvas, (bx, by), (bx + bw, by + bh), LINE, 1, cv2.LINE_AA)
-    cv2.line(canvas, (bx, by), (bx + bw, by), CYAN, 1, cv2.LINE_AA)
-    _chip(canvas, "进行步骤", bx + 12, by + 8, DIM, font_small, bg=PANEL)
-    _chip(canvas, info.get("step") or "待识别", bx + 104, by + 30, WHITE,
-          font_big, bg=PANEL)
-    done = int(info.get("done", 0))
-    for index in range(4):
-        cx_ = bx + 226 + index * 24
-        cy_ = by + bh // 2 + 6
-        if index < done:
-            cv2.circle(canvas, (cx_, cy_), 8, CYAN, 2, cv2.LINE_AA)
-            cv2.circle(canvas, (cx_, cy_), 3, CYAN, -1, cv2.LINE_AA)
-        elif index == done:
-            cv2.circle(canvas, (cx_, cy_), 8, WHITE, 2, cv2.LINE_AA)
-        else:
-            cv2.circle(canvas, (cx_, cy_), 8, LINE, 1, cv2.LINE_AA)
-        cv2.putText(canvas, str(index), (cx_ - 3, cy_ - 13), cv2.FONT_HERSHEY_SIMPLEX,
-                    0.42, DIM, 1, cv2.LINE_AA)
-    # ---------------- 底部三个按钮 ----------------
-    from edge.drawing import _measure_label as _ml2
+@lru_cache(maxsize=320)
+def _label(value, size, color, bg, bold):
+    """只光栅化变化的字符串，避免每帧重绘整屏中文。"""
+    font = _font(size, bold)
+    if font is None:
+        value = value.encode("ascii", "replace").decode()
+        scale = size / 34
+        (w, h), base = cv2.getTextSize(value, 0, scale, 1)
+        patch = np.full((h + base + 2, w + 2, 3), bg, np.uint8)
+        cv2.putText(patch, value, (1, h), 0, scale, color, 1, AA)
+        return patch
+    from PIL import Image, ImageDraw
 
-    def _small_button(rect, label, active):
-        x0, y0, w0, h0 = rect
-        if w0 <= 0:
+    box = font.getbbox(value)
+    left, top, right, bottom = box
+    tile = Image.new("RGB", (right - left, bottom - top), bg[::-1])
+    ImageDraw.Draw(tile).text((-left, -top), value, font=font, fill=color[::-1])
+    return cv2.cvtColor(np.asarray(tile), cv2.COLOR_RGB2BGR)
+
+
+def hit_test(layout_rects, x, y):
+    for key, (left, top, width, height) in layout_rects.items():
+        if (
+            key.startswith(("button_", "top_"))
+            and left <= x < left + width
+            and top <= y < top + height
+        ):
+            return key
+    return None
+
+
+class UI:
+    def __init__(self, canvas):
+        self.a = canvas
+        self.h, self.w = canvas.shape[:2]
+        self.s = min(self.w / 1024, self.h / 600)
+
+    def pt(self, x, y):
+        return round(x * self.w / 1024), round(y * self.h / 600)
+
+    def text(self, value, x, y, size=18, color=WHITE, bg=BG, align="left", bold=False, limit=0):
+        if not value:
             return
-        cv2.rectangle(canvas, (x0, y0), (x0 + w0, y0 + h0), PANEL, -1)
-        cv2.rectangle(canvas, (x0, y0), (x0 + w0, y0 + h0),
-                      CYAN if active else LINE, 2 if active else 1, cv2.LINE_AA)
-        lw = _ml2(label, font_small)[0]
-        _chip(canvas, label, x0 + (w0 + lw) // 2, y0 + (h0 - 30) // 2,
-              WHITE if active else DIM, font_small, right=True, bg=PANEL)
+        tile = _label(str(value), max(10, round(size * self.s)), color, bg, bold)
+        h, w = tile.shape[:2]
+        max_w = self.pt(limit, 0)[0]
+        if max_w and w > max_w:
+            h = max(1, round(h * max_w / w))
+            tile = cv2.resize(tile, (max_w, h), interpolation=cv2.INTER_AREA)
+            w = max_w
+        x, y = self.pt(x, y)
+        x -= w if align == "right" else w // 2 if align == "center" else 0
+        x, y = max(0, min(x, self.w - w)), max(0, min(y - h // 2, self.h - h))
+        self.a[y : y + h, x : x + w] = tile
 
-    running = info.get("btn_state") == "running"
-    _small_button(info.get("start_rect"), "计圈" if running else "开始", not running)
-    _small_button(info.get("reset_rect"), "标定", True)
-    _small_button(info.get("finish_rect"), "结束", running)
-    _small_button(info.get("judge_rect"), "判定", True)
-    recording = bool(info.get("recording"))
-    _small_button(info.get("record_rect"), "停止" if recording else "录制", recording)
-    _small_button(info.get("reset_all_rect"), "重置", True)
-    _small_button(info.get("qc_rect"), "质检", True)
-    _small_button(info.get("exit_rect"), "退出", False)
+    def line(self, x, y, u, v, color=LINE, weight=1):
+        cv2.line(self.a, self.pt(x, y), self.pt(u, v), color, max(1, round(weight * self.s)), AA)
+
+    def dot(self, x, y, r, color, width=-1):
+        cv2.circle(self.a, self.pt(x, y), max(1, round(r * self.s)), color, width, AA)
+
+    def box(self, rect, color, radius=9):
+        x, y, w, h = rect_for(rect, self.w, self.h)
+        r = min(round(self.s * radius), w // 2, h // 2)
+        if r <= 1:
+            self.a[y : y + h, x : x + w] = color
+            return
+        u, v = x + w - 1, y + h - 1
+        for a in (x + r, u - r):
+            for b in (y + r, v - r):
+                cv2.circle(self.a, (a, b), r, color, -1, AA)
+        self.a[y + r : y + h - r, x : x + w] = color
+        self.a[y : y + h, x + r : x + w - r] = color
+
+    def icon(self, name, x, y, color):
+        def line(a, b, c, d):
+            self.line(x + a, y + b, x + c, y + d, color, 2)
+
+        if name in ("focus", "logo"):
+            for i in (-1, 1):
+                for j in (-1, 1):
+                    line(10 * i, 5 * j, 10 * i, 10 * j)
+                    line(10 * i, 10 * j, 5 * i, 10 * j)
+            self.dot(x, y, 4, color, 2)
+        elif name == "play":
+            pts = np.array(
+                [self.pt(x - 6, y - 9), self.pt(x + 9, y), self.pt(x - 6, y + 9)], np.int32
+            )
+            cv2.fillConvexPoly(self.a, pts, color, AA)
+        elif name == "stop":
+            self.box((x - 8, y - 8, 16, 16), color, 3)
+        elif name == "record":
+            self.dot(x, y, 9, color, 1)
+            self.dot(x, y, 5, color)
+        elif name == "exit":
+            line(-2, -9, -9, -9)
+            line(-9, -9, -9, 9)
+            line(-9, 9, -2, 9)
+            line(-4, 0, 10, 0)
+            line(5, -5, 10, 0)
+            line(5, 5, 10, 0)
+        elif name == "reset":
+            r = max(2, round(9 * self.s))
+            cv2.ellipse(self.a, self.pt(x, y), (r, r), 0, 205, 505, color, 2, AA)
+            line(-9, -10, -9, -3)
+            line(-9, -3, -2, -3)
+        elif name == "lock":
+            self.dot(x, y - 4, 6, color, 2)
+            self.box((x - 9, y - 2, 18, 13), color, 3)
+        elif name == "check":
+            self.dot(x, y, 10, color, 2)
+            line(-5, 0, -1, 4)
+            line(-1, 4, 5, -4)
+        elif name == "arrow":
+            line(-10, 0, 10, 0)
+            line(3, -7, 10, 0)
+            line(3, 7, 10, 0)
+
+    def button(self, rect, label, icon, bg=KEY, fg=WHITE):
+        self.box(rect, bg)
+        x, y, w, h = rect
+        size = 19 if h >= 48 else 17
+        cx, cy = x + w / 2, y + h / 2
+        self.icon(icon, cx - size * len(label) / 2 - 6, cy, fg)
+        self.text(label, cx + 16, cy, size, fg, bg, "center", limit=w - 39)
+
+    def brand(self, name="装配检测"):
+        self.box((16, 12, 36, 36), CYAN, 10)
+        self.icon("logo", 34, 30, BG)
+        self.text(name, 66, 30, 23, WHITE, BG, bold=True)
+
+
+def _steps(ui, step):
+    key = str(step).lower().replace("_", "")
+    active = {f"step{i}": i for i in range(4)}.get(key, -1)
+    if key == "complete":
+        active = 3
+    ui.box((640, 64, 368, 89), PANEL, 12)
+    for i, label in enumerate(STEPS):
+        x = 692 + i * 88
+        if i:
+            ui.line(x - 66, 94, x - 22, 94, CYAN if i <= active else LINE, 2)
+        fg = CYAN if i <= active else DIM
+        if i == active:
+            ui.dot(x, 94, 16, CYAN)
+            ui.text(str(i), x, 94, 17, BG, CYAN, "center", True)
+        elif i < active:
+            ui.icon("check", x, 94, CYAN)
+        else:
+            ui.dot(x, 94, 14, LINE, 2)
+            ui.text(str(i), x, 94, 16, DIM, PANEL, "center")
+        ui.text(label, x, 131, 17, fg, PANEL, "center")
+
+
+def _meter(ui, y, name, turns, target, color, hint=""):
+    ui.text(name, 660, y, 18, WHITE, PANEL)
+    if hint:
+        ui.text(hint, 988, y, 18, DIM, PANEL, "right")
+    else:
+        ui.text(f"{turns:.2f}", 908, y, 29, color, PANEL, "right", True, limit=119)
+        ui.text(f"/ {target:g} 圈", 988, y + 2, 16, DIM, PANEL, "right", limit=72)
+    ui.box((660, y + 24, 328, 7), LINE, 4)
+    length = round(328 * max(0, min(1, turns / max(target, 0.001))))
+    if length:
+        ui.box((660, y + 24, length, 7), color, 4)
+
+
+def draw(canvas, info, font_big=None, font_small=None):
+    if canvas is None or not canvas.size:
+        return
+    ui = UI(canvas)
+    data = dict(info.get("rows", []))
+    ui.brand()
+    ui.line(184, 18, 184, 42)
+    ui.dot(206, 30, 4, CYAN)
+    ui.text(data.get("工位", "待识别"), 219, 30, 17, DIM, limit=205)
+    ui.text(info.get("footer", ""), 765, 30, 15, DIM, align="right", limit=303)
+    rec = info.get("recording")
+    ui.button(
+        RECTS["button_record"],
+        "停止" if rec else "录制",
+        "record",
+        DANGER if rec else PANEL,
+        RED if rec else WHITE,
+    )
+    ui.button(RECTS["button_exit"], "退出", "exit", PANEL, DIM)
+    _steps(ui, data.get("步骤", info.get("step")))
+    ui.box((640, 163, 368, 192), PANEL, 12)
+    ui.text("顶盖计圈方式", 660, 188, 16, DIM, PANEL)
+    for mode, key, name in [("server", "top_cloud", "云端"), ("edge", "top_local", "本地")]:
+        if mode == "server" and not info.get("can_switch", True):
+            continue
+        on = info.get("top_mode") == mode
+        ui.box(RECTS[key], GLOW if on else KEY, 8)
+        ui.text(
+            name, RECTS[key][0] + 38, 188, 17, CYAN if on else DIM, GLOW if on else KEY, "center"
+        )
+    state = info.get("btn_state", "idle")
+    rod_color = RED if state == "ng" else CYAN
+    rod_label = "支撑杆" if "仅参考" not in data else "支撑杆估算"
+    _meter(
+        ui,
+        237,
+        rod_label,
+        info.get("rod_turns", 0),
+        info.get("rod_target", 4.5),
+        rod_color,
+        "待开始" if state == "idle" else "",
+    )
+    _meter(
+        ui,
+        304,
+        "顶盖",
+        info.get("top_turns") or 0,
+        info.get("top_target") or 2,
+        BLUE,
+        "等待云端" if data.get("顶部计圈") == "等待云端" else "",
+    )
+    ui.box((640, 365, 368, 155), PANEL, 12)
+    for y, key in [(391, "完整性"), (438, "罗盘")]:
+        value = data.get(key, "—")
+        color = (
+            RED
+            if ("不合格" in value or value == "装反")
+            else (CYAN if ("合格" in value or value == "正面") else AMBER if value != "—" else DIM)
+        )
+        ui.text("罗盘朝向" if key == "罗盘" else key, 660, y, 18, DIM, PANEL)
+        ui.text(value, 988, y, 18, color, PANEL, "right", limit=220)
+    ui.line(660, 415, 988, 415)
+    verdict = data.get("判定", "待判定")
+    fill, color = {"合格": (GLOW, CYAN), "不合格": (DANGER, RED)}.get(verdict, (KEY, DIM))
+    ui.box((650, 463, 348, 47), fill, 8)
+    ui.text("检测结果", 662, 486, 17, WHITE, fill)
+    ui.text(verdict, 986, 486, 21, color, fill, "right", True)
+    running = state == "running"
+    action = info.get("action")
+    if action is None:
+        action = "finish" if running else "start" if state != "ok" else "judge"
+    if info.get("guide"):
+        ui.text(info["guide"], 485, 30, 16, CYAN, align="center", limit=275)
+    for key, label, icon in (
+        ("reset", "标定", "focus"),
+        ("qc", "锁定质检", "lock"),
+        ("start", "计圈中" if running else "开始计圈", "play"),
+        ("finish", "结束计圈", "stop"),
+        ("judge", "判定", "check"),
+        ("reset_all", "重置", "reset"),
+    ):
+        active = key == action
+        ui.button(
+            RECTS["button_" + key], label, icon, CYAN if active else KEY, BG if active else WHITE
+        )
+
+
+def guidance(check, locked, screw, ready, side, top_done, verdict):
+    """只控制提示与高亮，检测判定由 app 负责。"""
+    if verdict == "合格":
+        return "reset_all", "换件前请重置"
+    if screw.running:
+        if not ready:
+            return "", "计圈暂停，请检查零件位置"
+        if screw.turns + 1e-9 >= screw.min_turns:
+            return "finish", "已达目标，请结束计圈"
+        return "", "正在计圈"
+    if check is not None and locked is None:
+        if check.calibrating:
+            return "", "请保持标准件静止"
+        if not check.calibrated:
+            return "reset", "放置标准件后标定"
+        if check.ok is None:
+            return "", "请将罗盘放在物料区"
+        return "qc", "请锁定完整性结果"
+    if locked is not None and not locked[0]:
+        return "reset_all", "完整性异常，请检查零件"
+    if screw.state != "ok":
+        if ready:
+            return "start", "请开始支撑杆计圈"
+        return "", "请放好底座并取出支撑杆"
+    if not side or side[0] != "front":
+        return "", "请检查罗盘朝向"
+    if not top_done:
+        return "", "请安装并拧紧顶盖"
+    return "judge", "请确认装配步骤" if verdict else "请确认装配结果"

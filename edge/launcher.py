@@ -26,99 +26,102 @@ import sys
 import time
 from pathlib import Path
 
-import cv2
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from edge.drawing import draw_text_box, load_cjk_font          # noqa: E402
-from edge.framebuffer import FbWriter, WindowScreen            # noqa: E402
-from edge.touch import TouchReader                             # noqa: E402
+from edge import hud
+from edge.framebuffer import FbWriter, WindowScreen  # noqa: E402
+from edge.touch import TouchReader  # noqa: E402
 
-BG = (255, 255, 255)
-CYAN = (192, 101, 21)
-BLACK = (10, 10, 10)
-DIM = (90, 90, 90)
-LINE = (200, 200, 200)
 MODE_FILE = "/tmp/edge_top_mode"
 
 
-def build_page(width: int, height: int):
-    """画一页：标题 + 两个大按钮。返回 (BGR图, {模式: 矩形})。"""
-    page = np.full((height, width, 3), BG, np.uint8)
-    cv2.rectangle(page, (0, 0), (width - 1, height - 1), LINE, 2)
-    font_title = load_cjk_font(46)
-    font_btn = load_cjk_font(40)
-    font_sub = load_cjk_font(24)
+def _hardware(ui, x, y, cloud, color):
+    """等距线稿。云端为三层服务器，本地为引脚芯片。"""
 
-    title = "装配工位 · 顶部红点计圈"
-    tw = _text_width(title, font_title)
-    draw_text_box(page, title, (width + tw) // 2, 74, CYAN, font=font_title,
-                  right=True, pad=0, bg=BG)
+    def outline(points):
+        for a, b in zip(points, points[1:]):
+            ui.line(x + a[0], y + a[1], x + b[0], y + b[1], color, 2)
 
-    w, h = 380, 250
-    top = 170
-    left = (width - w * 2 - 60) // 2
-    rects = {"server": (left, top, w, h), "edge": (left + w + 60, top, w, h)}
+    def tile(d, w):
+        h = w / 2
+        outline([(-w, d), (0, d - h), (w, d), (0, d + h), (-w, d)])
 
-    def card(rect, name, desc, mode):
-        x, y, cw, ch = rect
-        cv2.rectangle(page, (x, y), (x + cw, y + ch), BG, -1)
-        cv2.rectangle(page, (x, y), (x + cw, y + ch), CYAN, 3)
-        cw_name = _text_width(name, font_btn)
-        draw_text_box(page, name, x + (cw + cw_name) // 2, y + 40, BLACK,
-                      font=font_btn, right=True, pad=0, bg=BG)
-        cw_desc = _text_width(desc, font_sub)
-        draw_text_box(page, desc, x + (cw + cw_desc) // 2, y + 130, DIM,
-                      font=font_sub, right=True, pad=0, bg=BG)
-        tip = "电脑端算（原方式）" if mode == "server" else "树莓派直接算"
-        cw_tip = _text_width(tip, font_sub)
-        draw_text_box(page, tip, x + (cw + cw_tip) // 2, y + 180, DIM,
-                      font=font_sub, right=True, pad=0, bg=BG)
-
-    card(rects["server"], "云端", "识别服务器算", "server")
-    card(rects["edge"], "本地", "树莓派端侧算", "edge")
-
-    # 退出程序按钮（底部居中）
-    exit_rect = ((width - 220) // 2, height - 96, 220, 52)
-    ex, ey, ew, eh = exit_rect
-    cv2.rectangle(page, (ex, ey), (ex + ew, ey + eh), BG, -1)
-    cv2.rectangle(page, (ex, ey), (ex + ew, ey + eh), LINE, 2)
-    label = "退出程序"
-    lw = _text_width(label, font_sub)
-    draw_text_box(page, label, ex + (ew + lw) // 2, ey + 10, DIM, font=font_sub,
-                  right=True, pad=0, bg=BG)
-    foot = "点卡片开始 · 点「退出程序」关闭"
-    fw = _text_width(foot, font_sub)
-    draw_text_box(page, foot, (width + fw) // 2, height - 140, DIM,
-                  font=font_sub, right=True, pad=0, bg=BG)
-    return page, rects, exit_rect
+    if cloud:
+        for d in (38, 19, 0):
+            outline([(-52, d), (-52, d + 7), (0, d + 33), (52, d + 7), (52, d)])
+            ui.dot(x - 39, y + d + 10, 2, color)
+            ui.dot(x - 30, y + d + 14, 2, color)
+        tile(0, 52)
+        outline([(0, 26), (0, 33)])
+    else:
+        tile(16, 51)
+        tile(16, 28)
+        outline([(-51, 16), (-51, 27), (0, 53), (51, 27), (51, 16)])
+        for i in range(5):
+            u = 9 + i * 9
+            for sign in (-1, 1):
+                outline([(sign * u, 53 - u / 2), (sign * (u + 12), 59 - u / 2)])
+                outline([(sign * u, -10 + u / 2), (sign * (u + 12), -16 + u / 2)])
+        ui.dot(x - 17, y + 16, 3, color)
 
 
-def _text_width(text: str, font) -> int:
-    try:
-        from PIL import Image, ImageDraw
-        probe = Image.new("RGB", (8, 8))
-        left, top, right, bottom = ImageDraw.Draw(probe).textbbox((0, 0), text, font=font)
-        return max(1, right - left)
-    except Exception:
-        return len(text) * 20
+def build_page(width, height):
+    page = np.full((height, width, 3), hud.BG, np.uint8)
+    ui = hud.UI(page)
+    ui.brand()
+    ui.line(16, 63, 1008, 63)
+    ui.text("选择识别模式", 64, 135, 36, hud.WHITE, bold=True)
+    ui.text("根据工位网络和设备选择运行方式", 65, 184, 19, hud.DIM)
+    rects = {}
+    for i, (mode, title, desc, tag, color, fill) in enumerate(
+        [
+            ("server", "云端识别", "由电脑运行识别模型", "需要连接服务器", hud.CYAN, hud.GLOW),
+            ("edge", "本地识别", "由树莓派运行识别模型", "支持离线运行", hud.BLUE, hud.KEY),
+        ]
+    ):
+        x = 64 + 460 * i
+        rect = (x, 231, 436, 274)
+        rects[mode] = hud.rect_for(rect, width, height)
+        ui.box(rect, hud.PANEL, 18)
+        ui.box((x + 26, 258, 156, 36), fill, 8)
+        ui.text(tag, x + 104, 276, 16, color, fill, "center")
+        _hardware(ui, x + 344, 296, mode == "server", color)
+        ui.text(title, x + 26, 346, 30, hud.WHITE, hud.PANEL, bold=True)
+        ui.text(desc, x + 26, 391, 18, hud.DIM, hud.PANEL)
+        ui.line(x + 26, 430, x + 410, 430)
+        ui.text("进入工位", x + 26, 467, 20, color, hud.PANEL)
+        ui.icon("arrow", x + 395, 467, color)
+    exit_rect = (864, 8, 144, 44)
+    ui.button(exit_rect, "退出程序", "exit", hud.PANEL, hud.DIM)
+    return page, rects, hud.rect_for(exit_rect, width, height)
 
 
-def _show_starting(fb, width: int, height: int, mode: str) -> None:
-    """点完之后先换一屏，告诉用户已经点到了、正在启动哪个程序。"""
-    page = np.full((height, width, 3), BG, np.uint8)
-    cv2.rectangle(page, (0, 0), (width - 1, height - 1), LINE, 2)
-    font_big = load_cjk_font(44)
-    font_sub = load_cjk_font(24)
-    text = "正在启动 · 云端（电脑端算）" if mode == "server" else "正在启动 · 本地（树莓派算）"
-    tw = _text_width(text, font_big)
-    draw_text_box(page, text, (width + tw) // 2, height // 2 - 40, CYAN,
-                  font=font_big, right=True, pad=0, bg=BG)
-    sub = "连接识别服务…" if mode == "server" else "离线运行，不连服务器"
-    sw = _text_width(sub, font_sub)
-    draw_text_box(page, sub, (width + sw) // 2, height // 2 + 40, DIM,
-                  font=font_sub, right=True, pad=0, bg=BG)
+def _show_starting(fb, width, height, mode):
+    page = np.full((height, width, 3), hud.BG, np.uint8)
+    ui = hud.UI(page)
+    ui.brand()
+    cloud = mode == "server"
+    color = hud.CYAN if cloud else hud.BLUE
+    _hardware(ui, 512, 207, cloud, color)
+    ui.text(
+        "正在启动云端识别" if cloud else "正在启动本地识别",
+        512,
+        338,
+        30,
+        hud.WHITE,
+        align="center",
+        bold=True,
+    )
+    ui.text(
+        "正在连接识别服务器…" if cloud else "正在加载本地模型…",
+        512,
+        389,
+        19,
+        hud.DIM,
+        align="center",
+    )
     fb.show(page)
 
 
@@ -128,6 +131,7 @@ def notify_server(server: str, mode: str) -> None:
         return
     try:
         import urllib.request as _ur
+
         url = server.rstrip("/") + f"/mode?top={mode}"
         _ur.urlopen(url, timeout=2).read()
     except Exception:
@@ -138,15 +142,18 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="开机选择页：云端 / 本地")
     parser.add_argument("--fb", default="/dev/fb0")
     parser.add_argument("--touch", default="/dev/input/event0")
-    parser.add_argument("--window", action="store_true",
-                        help="桌面窗口模式（装了桌面环境时用）：画到窗口里，鼠标/触摸都能点")
+    parser.add_argument(
+        "--window",
+        action="store_true",
+        help="桌面窗口模式（装了桌面环境时用）：画到窗口里，鼠标/触摸都能点",
+    )
     parser.add_argument("--server", default="", help="识别服务地址，选完顺手通知 /mode")
     parser.add_argument("--default", choices=("server", "edge"), default="server")
     parser.add_argument("--timeout", type=float, default=0.0, help="0=一直等用户点")
     parser.add_argument("--no-touch", action="store_true", help="不看触摸屏，直接选默认")
     args = parser.parse_args()
 
-    source = None                 # 事件来源：触摸屏（窗口模式和 framebuffer 都用它）
+    source = None  # 事件来源：触摸屏（窗口模式和 framebuffer 都用它）
     if args.window:
         screen = WindowScreen(1024, 600, title="装配工位 · 选择模式")
         width, height = screen.width, screen.height
@@ -159,8 +166,7 @@ def main() -> int:
             source = touch
             print(f"[选择页] 等待点击（触摸屏 {args.touch}）", flush=True)
         else:
-            print(f"[选择页] 没有触摸屏（{touch.error}），用默认 {args.default}",
-                  flush=True)
+            print(f"[选择页] 未连接触摸屏（{touch.error}）", flush=True)
     if source is None and not args.window:
         print("[选择页] 没有输入设备，直接按默认走", flush=True)
 
@@ -172,13 +178,17 @@ def main() -> int:
     started = time.time()
     while True:
         if args.window:
-            screen.show(page)                     # 泵一下窗口事件（waitKey）
+            screen.show(page)  # 泵一下窗口事件（waitKey）
             if getattr(screen, "closed", False):
                 print("[选择页] 窗口被关闭 → 退出程序", flush=True)
                 Path(MODE_FILE).write_text("exit", encoding="utf-8")
                 screen.close()
                 return 0
         events = source.poll() if source is not None else []
+        if args.window:
+            clicks = screen.poll()
+            if not events:
+                events = clicks
         if args.window and getattr(screen, "closed", False):
             Path(MODE_FILE).write_text("exit", encoding="utf-8")
             screen.close()
@@ -211,11 +221,14 @@ def main() -> int:
     Path(MODE_FILE).write_text(mode, encoding="utf-8")
     # 立刻换一屏"正在启动"，别让用户对着原页面等（服务端发现要几秒）
     _show_starting(screen, width, height, mode)
-    if mode == "server":              # 选本地就完全不碰服务器（无依赖）
+    if mode == "server":  # 选本地就完全不碰服务器（无依赖）
         notify_server(args.server, mode)
     screen.close()
-    print(f"[选择页] 已选：{'本地（树莓派算）' if mode == 'edge' else '云端（电脑算）'}"
-          f" → {MODE_FILE}", flush=True)
+    print(
+        f"[选择页] 已选：{'本地（树莓派算）' if mode == 'edge' else '云端（电脑算）'}"
+        f" → {MODE_FILE}",
+        flush=True,
+    )
     return 0
 
 

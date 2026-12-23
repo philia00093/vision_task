@@ -212,14 +212,7 @@ class WindowScreen:
     def _on_mouse(self, event, x, y, flags, param):
         if event not in (cv2.EVENT_LBUTTONDOWN, cv2.EVENT_LBUTTONUP):
             return
-        # 窗口可能被缩放：把窗口坐标换算回画布坐标
-        try:
-            _rx, _ry, rw, rh = cv2.getWindowImageRect(self.title)
-            if rw > 0 and rh > 0:
-                x = int(x * self.width / rw)
-                y = int(y * self.height / rh)
-        except Exception:
-            pass
+        # HighGUI 的回调已给出 imshow 图像坐标，窗口缩放后不能再除一次比例。
         self._events.append((int(x), int(y), event == cv2.EVENT_LBUTTONDOWN))
         if len(self._events) > 32:
             del self._events[:len(self._events) - 32]
