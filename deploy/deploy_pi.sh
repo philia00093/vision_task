@@ -36,7 +36,7 @@ say "目标 $PI_USER@$PI_HOST"
 # ---------- 2. 代码 ----------
 say "同步代码"
 rsync -a --delete --exclude __pycache__ "$ROOT/edge/" "$PI_USER@$PI_HOST:$PI_DIR/edge/" || die "同步 edge/ 失败"
-rsync -a "$ROOT/protocol.py" "$PI_USER@$PI_HOST:$PI_DIR/" || die "同步 protocol.py 失败"
+rsync -a "$ROOT/protocol.py" "$ROOT/rotation.py" "$PI_USER@$PI_HOST:$PI_DIR/" || die "同步 protocol.py 失败"
 
 # ---------- 3. 中文字体（缺了屏上一个字都不显示） ----------
 if ssh_pi '[ -f /usr/share/fonts/truetype/wqy/wqy-zenhei.ttc ]'; then

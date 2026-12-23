@@ -1,32 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""螺丝/支撑杆拧紧检测：数**转了多少钱圈**。
-
-物理依据
---------
-待装的支撑杆是**偏心**的（杆头不在旋转轴上）。把它拧进去时，杆头绕轴心画圆：
-
-    杆头角度 θ 每转一圈变化 360°，累计 |Δθ| / 360 = 转了几圈
-
-所以只要每帧求出"杆头相对轴心的角度"，把相邻帧的角度差 unwrap 累加，就是圈数。
-这和"面积/灰度"不同，对光照不敏感，只跟几何位置有关。
-
-三个必须处理的坑
-----------------
-1. **角度折叠**：相邻帧角度差超过 180° 会被当成"反着转"。这里设了 `max_step_deg`
-   （默认 90°），超过就丢弃这一帧，不累积。
-2. **丢帧/遮挡**：手、螺丝刀挡一下，ROI 里找不到杆头。连续丢就暂停累积，
-   不硬补 —— 宁可少数一圈，也不编造。
-3. **什么时候算"拧完"**：不是看圈数到没到，而是看**手停没停**。
-   连续 `stop_seconds`（默认 0.8s）没有明显转动，就判定动作结束，
-   再看累计圈数够不够 4.5 圈 —— 不够就报错。
-
-用法
-----
-    按屏上「开始装配支撑杆」按钮 → start()
-    每帧喂 ROI 图 → update()
-    自动停下后读 state/turns 显示"合格 / 不合格（只转了 X 圈）"
-"""
+"""支撑杆计圈会话。开始时清零，结束时按净角度结算。手部角度仅供参考。"""
 
 from __future__ import annotations
 
@@ -449,8 +423,7 @@ class ScrewTurns:
         self.pivot = None                       # 盘心（base 框心）
         self.rod_point = None                   # 杆心（support 框心）
         self._tip_prev = None                   # 上一帧偏心点（算切向/径向位移）
-        self._dir = 0                           # 旋转方向锁（+1/-1，0=还没定）
-        self._signed = 0.0                      # 带符号累计（只用来定方向）
+        self.dir_sign = 1
         self.motion_conf = 0.0
         self.state = IDLE
         self.confirmed = False
@@ -467,6 +440,8 @@ class ScrewTurns:
     # ------------------------------------------------------------ 控制
     def start(self, now: float | None = None) -> None:
         self.state = RUNNING
+        self.confirmed = False
+        self.hand_time = None
         self.turns = 0.0
         self.angle = None
         self.conf = 0.0
@@ -483,13 +458,13 @@ class ScrewTurns:
         self.rod_point = None
         self._tip_prev = None
         self.center = None
-        self._dir = 0
-        self._signed = 0.0
         self.started_at = time.time() if now is None else now
         self.last_move = self.started_at
 
     def reset(self) -> None:
         self.state = IDLE
+        self.confirmed = False
+        self.hand_time = None
         self.turns = 0.0
         self._accum = 0.0
         self._last_angle = None
@@ -522,8 +497,8 @@ class ScrewTurns:
             if abs(delta) > self.max_step_deg:
                 return
             if abs(delta) >= DEFAULT_MIN_MOVE_DEG:
-                self._accum += abs(delta)
-                self.turns = self._accum / 360.0
+                self._accum += delta * self.dir_sign
+                self.turns = max(0.0, self._accum) / 360.0
                 self.last_move = now
             return
 
@@ -556,46 +531,16 @@ class ScrewTurns:
             return
         if abs(delta) < DEFAULT_MIN_MOVE_DEG:
             return
-        self._signed += delta
-        if self._dir == 0:
-            if abs(self._signed) > 20.0:
-                self._dir = 1 if self._signed > 0 else -1
-            else:
-                return
-        if delta * self._dir < 0 and abs(delta) < 45.0:
-            return
-        self._accum += abs(delta)
-        self.turns = self._accum / 360.0
+        self._accum += delta * self.dir_sign
+        self.turns = max(0.0, self._accum) / 360.0
         self.last_move = now
         return
 
-        # ②' （旧的梯度直方图兜底，保留但不再走）
-        hist = grad_hist(roi)
-        conf = 0.0
-        delta = None
-        if hist is not None and self._last_hist is not None:
-            delta, conf = hist_shift(self._last_hist, hist)
-            if conf < 1.35:                   # 方向结构不明显：这一帧不算
-                                              # （实测静态画面 conf≈1.2，真转动时 >10）
-                delta = None
-        if hist is not None:
-            self._last_hist = hist
-        self.conf = conf
-        if delta is None:
-            self.lost += 1
-            return                            # 跟丢只是暂停累积，不结算（等按钮）
-        self.lost = 0
-        self.angle = float(delta)
-        if abs(delta) > self.max_step_deg:    # 这一帧不可信：别累积
-            return
-        if abs(delta) >= DEFAULT_MIN_MOVE_DEG:
-            # 累积**转动量**（绝对值）：拧紧只有一个方向，梯度直方图偶尔会给出反号，
-            # 直接累加就会出现"圈数往下掉"（实测 0.36 → 变小）。取绝对值就单调增。
-            self._accum += abs(delta)
-            self.turns = self._accum / 360.0
-            self.last_move = now
-        # 不再"停手自动结束"：实测拧的时候和停下来在画面上差别不大，
-        # 自动判停会误结算（刚按下就结束）。现在只认按钮：第二次按才结算。
+    def set_marker_angle(self, degrees):
+        """只在计圈会话内接收红点的净角度，结束后保持结算值。"""
+        if self.running:
+            self._accum = float(degrees)
+            self.turns = max(0.0, self._accum) / 360.0
 
     def update_hand(self, points, now: float | None = None) -> None:
         """用**手部关键点**推进计转：手掌方向变化 = 这一帧转过的角度。
@@ -606,8 +551,12 @@ class ScrewTurns:
         now = time.time() if now is None else now
         if self.state != RUNNING:
             return
+        if self.hand_time is None or not 0 < now-self.hand_time <= 0.6:
+            self._last_angle = None
+        self.hand_time = now
         angle = hand_angle(points)
         if angle is None:
+            self._last_angle = None
             self.lost += 1
             return
         self.lost = 0
@@ -622,16 +571,8 @@ class ScrewTurns:
             return
         if abs(delta) < DEFAULT_MIN_MOVE_DEG:
             return
-        self._signed += delta
-        if self._dir == 0:
-            if abs(self._signed) > 20.0:
-                self._dir = 1 if self._signed > 0 else -1
-            else:
-                return
-        if delta * self._dir < 0 and abs(delta) < 45.0:
-            return
-        self._accum += abs(delta)
-        self.turns = self._accum / 360.0
+        self._accum += delta * self.dir_sign
+        self.turns = max(0.0, self._accum) / 360.0
         self.last_move = now
 
     def confirm_done(self) -> None:
@@ -652,8 +593,8 @@ class ScrewTurns:
         now = time.time() if now is None else now
         if self.state != RUNNING:
             return
-        self.turns = abs(self._accum) / 360.0
-        self.state = OK if self.turns >= self.min_turns else NG
+        self.turns = max(0.0, self._accum) / 360.0
+        self.state = OK if self.turns + 1e-9 >= self.min_turns else NG
 
     def describe(self) -> str:
         if getattr(self, "confirmed", False) and self.state == OK:

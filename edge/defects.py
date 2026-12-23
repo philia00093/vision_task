@@ -1,40 +1,19 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""零件缺陷检查：偏导求轮廓面积，和基准比，超过容差判不合格。
-
-原理
-----
-拿检测框里的零件图 → Sobel 求偏导得到边缘幅值 → Otsu 二值化 → 闭运算把轮齿
-之间的缺口连起来 → 取最大外轮廓 → `cv2.contourArea` 得到**零件投影面积**（像素）。
-
-面积跟"零件多大"直接相关：缺齿、缺块、材料少一截，面积就会掉；装错型号、混进
-大一号的件，面积会涨。所以拿它做第一道缺陷判据是够用的，而且：
-· 跟摆放角度无关（面积是旋转不变量）
-· 跟颜色/亮度无关（只看边缘强度，不求灰度差）
-
-为什么用"当前测试"当基准
-------------------------
-同一台相机、同一个工位，零件面积是稳定的；但换镜头高度/换托盘会整体变一下。
-所以基准不做成硬编码，而是**开机先量若干帧取中位数**当基准，之后每帧和它比。
-容差默认 4%（`--part-tol 0.04`），超过就判 NG。
-
-为什么用中位数 + 时间窗
-----------------------
-现场实测同一颗好件连测 8 次，单帧面积波动 2.2%（标准差 387 / 均值 17646），
-偶尔会有 -4% 的离群值。单帧判定会把好件误判成 NG，所以取最近 `window` 次的中位数
-再比 —— 离群值直接被滤掉。
-"""
+"""物料区罗盘投影面积检查。标准件需显式标定，生产件只参与测量。"""
 
 from __future__ import annotations
 
+import json
+from pathlib import Path
 import cv2
 import numpy as np
 
-DEFAULT_TOL = 0.04          # 容差：4% 以外算不合格
+DEFAULT_TOL = 0.03          # 容差：3% 以外算不合格
 DEFAULT_SEARCH = 0.35       # 搜索窗在检测框基础上外扩多少（只是"找零件"的范围，不参与测量）
 DEFAULT_POS_TOL = 0.10      # 零件必须落在标定位置的 ±10% 内才算"在位"，才判、才显示
-DEFAULT_WINDOW = 9          # 取最近多少次测量取中位数
-DEFAULT_CALIB = 9           # 开机先量多少帧当基准
+DEFAULT_WINDOW = 15          # 取最近多少次测量取中位数
+DEFAULT_CALIB = 10          # 手动标定的样本数
 
 
 def edge_area(image, box, pad: float = 0.0) -> float:
@@ -85,132 +64,157 @@ def edge_area(image, box, pad: float = 0.0) -> float:
 
 
 class AreaChecker:
-    """一个零件的面积检查器：标定基准 → 逐帧测量 → 中位数判定。"""
+    """标定与检测互斥。ok 为 None 时禁止锁定，连续有效样本才有结论。"""
 
-    def __init__(self, name: str, tol: float = DEFAULT_TOL,
-                 window: int = DEFAULT_WINDOW, calib: int = DEFAULT_CALIB,
-                 ref: float | None = None, pos_tol: float = DEFAULT_POS_TOL):
+    def __init__(self, name, tol=DEFAULT_TOL, window=DEFAULT_WINDOW, calib=DEFAULT_CALIB,
+                 ref=None, pos_tol=DEFAULT_POS_TOL, profile=None):
         self.name = name
-        self.pos_tol = float(pos_tol)
-        self.center = None            # 标定出来的"应该在的位置"
-        self.frame_size = None
         self.tol = float(tol)
         self.window = max(1, int(window))
         self.calib = max(1, int(calib))
-        self.ref = float(ref) if ref else None
-        self.samples: list[float] = []
-        self.area = 0.0
-        self.ratio = 0.0
-        self.ok = True
-        self.pending = 0              # 连续几次和新结论一致（迟滞用）
-        self.confirm = 15             # 结论要连续这么多帧才翻（噪声不会再让灯闪）
-        self.judged = 0
-        self.failed = 0
-        self._calib_buf: list[float] = []
+        self.pos_tol = float(pos_tol)
+        self.profile = Path(profile) if profile else None
+        self.ref = float(ref) if ref and np.isfinite(ref) and ref > 0 else None
+        self.center = self.frame_size = self.thr = None
+        self.calibrating = False
+        self._calib_buf = []
+        self.reset_product()
+        if self.ref is None and self.profile and self.profile.is_file():
+            try:
+                data = json.loads(self.profile.read_text(encoding="utf-8"))
+                area = float(data["ref"])
+                thr = float(data["thr"])
+                x, y = map(float, data["center"])
+                w, h = map(int, data["size"])
+                if not (0 < area <= w*h and 0 <= thr <= 255 and 0 <= x < w and 0 <= y < h):
+                    raise ValueError("标定数据超出图像范围")
+                self.ref, self.thr = area, thr
+                self.center, self.frame_size = (x, y), (w, h)
+            except (OSError, ValueError, TypeError, KeyError, OverflowError) as exc:
+                print(f"[完整性] 标定文件无效，请重新标定：{exc}", flush=True)
 
-    # ------------------------------------------------------------ 标定
     @property
-    def calibrated(self) -> bool:
+    def calibrated(self):
         return self.ref is not None
 
-    def calibrate(self, area: float) -> bool:
-        """开机自动标定：攒够 calib 帧取中位数当基准。返回这次是否完成标定。"""
-        if self.calibrated or area <= 0:
-            return False
-        self._calib_buf.append(area)
-        if len(self._calib_buf) < self.calib:
-            return False
-        self.ref = float(np.median(self._calib_buf))
+    def reset_product(self):
+        self.samples = []
+        self.ok = None
+        self.area = self.ratio = 0.0
+        self.judged = self.failed = 0
         self._calib_buf.clear()
-        return True
+        self.calibrating = False
 
-    def set_ref(self, ref: float) -> None:
-        self.ref = float(ref)
+    def reset_calibration(self):
+        self.reset_product()
+        self.ref = self.center = self.frame_size = self.thr = None
+        self.calibrating = True
 
-    # ------------------------------------------------------------ 位置门限
-    def check_position(self, center, frame_shape) -> bool | None:
-        """零件在不在"应该在的位置"（±pos_tol）。
-
-        返回 True=在位（可以判、可以显示）、False=不在位（不判也不显示）、
-        None=第一次见到（把当前位置记成基准）。
-        为什么要有这条：零件被拿在手上、路过画面时也会被检出，那时候量面积既不准
-        也没意义；只有摆到标定位置附近，才说明它"放好了"。
-        """
-        if center is None or frame_shape is None:
-            return False
-        height, width = frame_shape[:2]
-        if self.center is None:
-            self.center = (float(center[0]), float(center[1]))
-            self.frame_size = (int(width), int(height))
-            return None
-        dx = abs(float(center[0]) - self.center[0]) / max(width, 1)
-        dy = abs(float(center[1]) - self.center[1]) / max(height, 1)
-        return dx <= self.pos_tol and dy <= self.pos_tol
-
-    def reset_position(self) -> None:
-        self.center = None
-
-    # ------------------------------------------------------------ 测量
-    def push(self, area: float):
-        """喂一次测量，返回 (中位面积, 相对误差, 是否合格)。"""
-        if area <= 0:
-            return self.area, self.ratio, self.ok
-        # 离群值剔除：只丢"离谱到不可能是同一颗件"的读数。
-        # 原来是 8%，结果换成明显不同的零件时读数差 >8%，全被当离群值丢掉，
-        # 判定就永远停在"合格"——这是"罗盘无论如何都说好"的直接原因。
-        if len(self.samples) >= 5 and self.area > 0:
-            if abs(area - self.area) / self.area > 0.35:
-                return self.area, self.ratio, self.ok
-        self.samples.append(area)
-        if len(self.samples) > self.window:
-            del self.samples[:len(self.samples) - self.window]
-        self.area = float(np.median(self.samples))
-        if not self.calibrated:
-            self.calibrate(area)
-            return self.area, 0.0, True
-        self.ratio = (self.area - self.ref) / self.ref if self.ref else 0.0
-        raw_ok = abs(self.ratio) <= self.tol
-        # 迟滞：单帧噪声（实测两种读数差 7%）不再让合格/不合格来回翻，
-        # 要连续 confirm 帧都持相反结论才真正切换
-        if raw_ok == self.ok:
-            self.pending = 0
-        else:
-            self.pending += 1
-            if self.pending >= self.confirm:
-                self.ok = raw_ok
-                self.pending = 0
-        self.judged += 1
-        if not self.ok:
-            self.failed += 1
-        return self.area, self.ratio, self.ok
-
-    def reset_calibration(self) -> None:
-        """重新标定：清掉基准和所有锁死的参数，接下来 10 帧重新取基准。"""
-        self.ref = None
+    def interrupt(self):
         self.samples.clear()
         self._calib_buf.clear()
-        self.pending = 0
-        self.ok = True
-        self.area = 0.0
-        self.ratio = 0.0
-        self.judged = 0
-        self.failed = 0
-        for name in ("size", "roi_center", "edge_thr", "bright_thr"):
-            if hasattr(self, name):
-                setattr(self, name, None)
+        self.ok = None
 
-    def describe(self) -> str:
-        if not self.calibrated:
-            return f"{self.name} 面积：标定中 {len(self._calib_buf)}/{self.calib}"
-        verdict = "OK" if self.ok else "NG"
-        return (f"{self.name} 面积 {self.area:.0f}（基准 {self.ref:.0f}，"
-                f"Δ {self.ratio*100:+.1f}%）{verdict}")
+    def check_position(self, center, frame_shape):
+        if center is None or frame_shape is None:
+            return False
+        h, w = frame_shape[:2]
+        if self.center is None:
+            self.center = tuple(map(float, center))
+            self.frame_size = (w, h)
+        return (self.frame_size == (w, h)
+                and abs(center[0] - self.center[0]) <= w*self.pos_tol
+                and abs(center[1] - self.center[1]) <= h*self.pos_tol)
 
-    def label(self) -> str:
+    def calibrate(self, area):
+        if not self.calibrating:
+            return False
+        self._calib_buf.append(area)
+        self._calib_buf = self._calib_buf[-self.calib:]
+        if len(self._calib_buf) < self.calib:
+            return False
+        ref = float(np.median(self._calib_buf))
+        if any(abs(v/ref - 1) > self.tol for v in self._calib_buf):
+            return False
+        if self.profile:
+            if self.center is None or self.thr is None or self.frame_size is None:
+                return False
+            data = dict(ref=ref, thr=self.thr, center=self.center, size=self.frame_size)
+            tmp = self.profile.with_suffix(".tmp")
+            try:
+                self.profile.parent.mkdir(parents=True, exist_ok=True)
+                tmp.write_text(json.dumps(data), encoding="utf-8")
+                tmp.replace(self.profile)
+            except OSError as exc:
+                print(f"[完整性] 无法保存标定：{exc}", flush=True)
+                return False
+        self.ref = ref
+        self.reset_product()
+        print(f"[完整性] 标准面积已标定 {ref:.1f}", flush=True)
+        return True
+
+    def set_ref(self, ref):
+        self.reset_product()
+        self.ref = float(ref) if ref > 0 else None
+
+    def push(self, area):
+        if not np.isfinite(area) or area <= 0:
+            self.interrupt()
+        elif self.calibrating:
+            self.calibrate(area)
+        elif self.calibrated:
+            # 结论反转时立即撤销旧结果，不能把持续缺损作为离群值丢弃。
+            good = abs(area - self.ref) <= self.tol*self.ref
+            if self.samples and good != (abs(self.samples[-1] - self.ref) <= self.tol*self.ref):
+                self.interrupt()
+            self.samples.append(float(area))
+            self.samples = self.samples[-self.window:]
+            self.area = float(np.median(self.samples))
+            self.ratio = (self.area - self.ref) / self.ref
+            if len(self.samples) == self.window:
+                self.ok = bool(good)
+                self.judged += 1
+                self.failed += int(not good)
+        return self.area, self.ratio, self.ok
+
+    def label(self):
+        if self.calibrating:
+            return f"标定中 {len(self._calib_buf)}/{self.calib}"
         if not self.calibrated:
-            return f"{self.name} 标定中"
-        return (f"{self.name} A{self.area:.0f} {self.ratio*100:+.1f}% "
-                f"{'合格' if self.ok else '不合格'}")
+            return "待标定"
+        if self.ok is None:
+            return f"待确认 {len(self.samples)}/{self.window}"
+        return f"{'合格' if self.ok else '不合格'} {self.ratio*100:+.1f}%"
+
+    def describe(self):
+        return f"{self.name} {self.label()} 面积 {self.area:.0f} 基准 {self.ref or 0:.0f}"
+
+
+def inspect_tray(check, source, detections, zone, offset, hands):
+    """检测框已恢复为原图坐标。量原始裁剪图时只扣除裁剪偏移。"""
+    from rotation import in_zone
+    if not (check.calibrated or check.calibrating):
+        return
+    targets = [d["box"] for d in detections if d["name"] == "compass"
+               and not d.get("predicted") and in_zone(d["box"], zone)]
+    if len(targets) != 1:
+        check.interrupt()
+        return
+    x, y, u, v = targets[0]
+    for hand in hands:
+        a, b, c, d = hand["box"]
+        if max(a, x) < min(c, u) and max(b, y) < min(d, v):
+            check.interrupt()
+            return
+    ox, oy = offset
+    part = measure_part(source, (x-ox, y-oy, u-ox, v-oy), thr=check.thr)
+    if part is None or not check.check_position(part["center"], source.shape):
+        check.interrupt()
+        return
+    if check.thr is None:
+        check.thr = part["thr"]
+    check.push(part["area"])
+    return part
 
 
 def bright_area(image, box, pad: float = 0.12) -> float:
@@ -298,6 +302,8 @@ def measure_part(image, box, margin: float = 0.12, thr=None, min_side: int = 8):
     cx = float(best_m["m10"] / best_m["m00"]) + X1
     cy = float(best_m["m01"] / best_m["m00"]) + Y1
     bx, by, bw, bh = cv2.boundingRect(best)
+    if bx == 0 or by == 0 or bx + bw >= width or by + bh >= height:
+        return None
     return {"area": area, "center": (cx, cy), "thr": float(thr),
             "bbox": (bx + X1, by + Y1, bw, bh),
             "window": (X1, Y1, int(X2 - X1), int(Y2 - Y1)),
@@ -486,6 +492,9 @@ def compass_side(image, box, score_threshold: float = COMPASS_RING_SCORE):
     if x2 - x1 < 40 or y2 - y1 < 40:
         return None, 0.0
     crop = image[y1:y2, x1:x2]
+    gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
+    if np.std(gray) < 5 or np.mean(gray) < 12:
+        return None, 0.0
     mask = red_mask(crop)
     height, width = mask.shape[:2]
     radius = min(width, height) * 0.5

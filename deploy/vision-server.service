@@ -8,7 +8,7 @@ Type=simple
 User=wzk
 WorkingDirectory=/home/wzk/study/vision_task
 ExecStart=/home/wzk/miniforge3/envs/yolo26/bin/python -u server/run_server.py \
-    --host 0.0.0.0 --port 8080 --imgsz 640 --device 0
+    --host 0.0.0.0 --port 8080 --imgsz 640 --device 0 --stage-zone 60 62 344 344
 Restart=always
 RestartSec=5
 

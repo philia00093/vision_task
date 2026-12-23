@@ -98,6 +98,7 @@ class RemoteRunner:
         # 播放缓冲用它把框和画面对上：屏幕上那帧是哪一帧，框就用哪一帧的结果。
         self.history: "OrderedDict[int, list]" = OrderedDict()
         self._boxes_time = 0.0
+        self.consumed_seq = 0
         self._last_ref = -1
         self._rtt_sum = 0.0
         self._rtt_n = 0
@@ -351,6 +352,7 @@ class RemoteRunner:
             self._drain_proc()
         self.submit(frame)
         with self._lock:
+            self.consumed_seq = self._last_ref
             boxes = list(self._boxes)
             fresh = (time.time() - self._boxes_time) <= self.stale_after
             self.result["inflight"] = max(0, self.sent - self.acked)

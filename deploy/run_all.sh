@@ -53,9 +53,9 @@ pi_ssh() {
 start_server() {
     if busy 8080; then ok "识别服务已在跑（8080）"; return; fi
     [ -f "$WEIGHTS" ] || { bad "找不到权重 $WEIGHTS"; return 1; }
-    extra=()
+    extra=(--stage-zone $STAGE_ZONE)
     if [ -n "$STAGE_WEIGHTS" ] && [ -f "$STAGE_WEIGHTS" ]; then
-        extra+=(--stage-weights "$STAGE_WEIGHTS" --stage-zone $STAGE_ZONE --stage-every 10)
+        extra+=(--stage-weights "$STAGE_WEIGHTS" --stage-every 10)
     fi
     if [ -n "$HAND_MODEL" ] && [ -f "$HAND_MODEL" ]; then
         extra+=(--hand-model "$HAND_MODEL" --hand-every 1)

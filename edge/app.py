@@ -18,8 +18,8 @@ from edge.args import build_parser
 from edge.camera import fourcc_str, open_camera, probe_modes
 from edge.capture import CaptureDeck, on_mouse
 from edge.constants import CAPTURE_SPECS, DEFAULT_TRAY_MIN_FILL, DEFAULT_YOLO_WEIGHTS, DEFAULT_ZONES_FILE, GREEN_MIN_FILL_RATIO, HAND_COLOR, IMAGE_SUFFIXES, PART_COLOR, TRAIL_COLOR, WINDOW, ZONE_COLORS
-from edge.defects import (AreaChecker, bright_area, compass_side, find_part,
-                          measure_part)
+from edge.defects import AreaChecker, compass_side, inspect_tray
+from rotation import TopPlacement, in_zone
 from edge.screen_rec import ScreenRecorder
 from edge.top_spin_edge import EdgeTopSpin
 from edge.drawing import (_measure_label, draw_area_verdict, draw_detection, draw_hint_panel, draw_machine_state,
@@ -35,7 +35,7 @@ from edge.parts import PartTracker
 from edge.stage_match import CascadeStageMatcher, SiftStageMatcher, StageMatcher
 from edge.stage_parts import UNKNOWN, PartCounter, stage_from_parts, stage_number, check_tray
 from edge.rod_dot import RodDot
-from edge.screw import NG, OK, RUNNING, ScrewTurns
+from edge.screw import OK, ScrewTurns
 from edge.stage_worker import StageWorker
 from edge.touch import TouchReader
 from edge.project import ROOT, ensure_dir
@@ -244,6 +244,7 @@ def main():
                    (f"{zone_file.name}（上次锁定的）" if preset_zones else "自动识别中"))
     # 零件模型：--no-yolo 或加载失败都不报错退出，只是降级成"只识别料盘"
     tracker_parts = None
+    stage_worker = hand_feed = side_result = touch = area_check = None
     stage = None
     if detect and not args.no_yolo:
         # ONNX 后端默认找同名 .onnx；其余用 .pt
@@ -358,13 +359,11 @@ def main():
             if tracker_parts is not None:
                 part_counter = PartCounter(tracker_parts.names.values(),
                                            memory=args.part_memory)
-                if not args.no_part_check:
-                    # 缺陷识别 1：compass 的面积（偏导求轮廓）跟基准比，超 4% 判 NG
-                    area_check = AreaChecker("compass", tol=args.part_tol,
-                                             window=args.part_window,
-                                             calib=args.part_calib,
-                                             ref=args.part_area_ref,
-                                             pos_tol=args.part_pos_tol)
+        if tracker_parts is not None and not args.no_part_check:
+            area_check = AreaChecker("compass", tol=args.part_tol, window=args.part_window,
+                                     calib=args.part_calib, ref=args.part_area_ref,
+                                     pos_tol=args.part_pos_tol,
+                                     profile=ROOT / Path(args.part_profile).expanduser())
         # 阶段模型最近一次出结果的时间：模型和"数零件"不要混在同一票里
         last_model_ts = 0.0
 
@@ -415,16 +414,13 @@ def main():
                       center_xy=rod_xy)
                if args.screw_mode == "dot" else None)
     rod_dot_ts = 0.0
-    rod_dot_last = None
     screw = ScrewTurns(min_turns=args.screw_min_turns, target_max=args.screw_max_turns,
                        stop_seconds=args.screw_stop, marker_hsv=marker_hsv)
-    if marker_hsv:
-        print(f"支撑杆计转：色标模式（{args.marker}）")
-    else:
-        print("支撑杆计转：**偏心运动模式**（帧间差 + 半径加权，不用任何标记）")
+    screw.dir_sign = -1 if args.rod_dir == "ccw" else 1
+    print(f"[支撑杆] 模式 {args.screw_mode}，目标 {screw.min_turns:g} 圈")
+    scr_w = screen_out.width if screen_out is not None else 1024
+    scr_h = screen_out.height if screen_out is not None else 600
     if not args.no_touch:
-        scr_w = screen_out.width if screen_out is not None else 1024
-        scr_h = screen_out.height if screen_out is not None else 600
         touch = TouchReader(device=args.touch_dev, width=scr_w, height=scr_h)
         if touch.start():
             print(f"触摸屏：{args.touch_dev} | 原始 x{touch.raw_x_range} y{touch.raw_y_range}"
@@ -456,39 +452,50 @@ def main():
     play_seq = 0                     # 入队用的本地帧号（不依赖网络是否发出去）
     last_display = None              # 上一帧显示内容，乱序时复用它而不是跳回实时帧
     last_matched = None              # 上一帧对齐到的检测（水位不足时复用）
-    last_area_log = 0.0
-    area_ng_streak = 0          # 完整性当前连续不合格帧数
     side_ng_streak = 0          # 罗盘当前连续装反帧数
-    area_ng_max = 0             # 本次会话里最长的一段连续不合格
     side_ng_max = 0             # 本次会话里最长的一段连续装反
-    # 顶部零件红点计圈：默认服务端算（老代码），监视台切到「端侧」才在树莓派算
+    # 顶盖计圈只采信当前产品和当前模式的数据。
     top_edge = EdgeTopSpin()
-    top_mode = {"where": str(getattr(args, "top_mode", None) or "server")}
-    top_log_at = 0.0
+    placement = TopPlacement()
+    top_mode = {"where": args.top_mode or "server"}
+    # 云端读数按产品代次隔离，复位确认之前不使用旧结果。
+    cloud = args.infer_backend == "http" and bool(args.server_url)
+    if not cloud:
+        top_mode["where"] = "edge"
+    requested_mode = args.top_mode
+    generation = 1
+    cloud_state = {}
+    wake_poll = threading.Event()
+    stop_poll = threading.Event()
 
     def _mode_poll():
-        """每 3 秒问一次电脑端：顶部计圈现在放哪算（/mode）。"""
-        last = None
-        while True:
+        import urllib.request as request
+        acknowledged = 0
+        base = args.server_url.rstrip("/")
+        nonlocal cloud_state, requested_mode
+        while not stop_poll.is_set():
+            cycle = generation
             try:
-                import urllib.request as _ur
-                url = (args.server_url or "").rstrip("/") + "/mode"
-                with _ur.urlopen(url, timeout=3) as _resp:
-                    _data = json.loads(_resp.read().decode("utf-8"))
-                _tt = _data.get("top_turns") or {}
-                top_mode["turns"] = float(_tt.get("turns") or 0.0)
-                top_mode["target"] = float(_tt.get("target") or 2.0)
-                where = str(_data.get("top_mode") or "server")
-                if where != last:
-                    last = where
-                    top_mode["where"] = where
-                    label = "端侧（树莓派算）" if where == "edge" else "服务端（电脑算）"
-                    print(f"[模式] 顶部计圈 → {label}", flush=True)
-            except Exception:
-                pass
-            time.sleep(3.0)
+                if acknowledged != cycle:
+                    with request.urlopen(base + "/turns?action=reset", timeout=2) as response:
+                        if not json.load(response).get("ok"):
+                            raise ValueError("云端计圈复位失败")
+                    acknowledged = cycle
+                query = f"?top={requested_mode}" if requested_mode else ""
+                with request.urlopen(base + "/mode" + query, timeout=2) as response:
+                    data = json.load(response)
+                state = data["top_turns"]
+                if cycle == generation:
+                    requested_mode = None
+                    cloud_state = dict(state, cycle=cycle, received=time.monotonic())
+                    top_mode["where"] = data["top_mode"]
+            except (OSError, ValueError, KeyError, TypeError):
+                cloud_state = {}
+            wake_poll.wait(0.4)
+            wake_poll.clear()
 
-    threading.Thread(target=_mode_poll, name="mode", daemon=True).start()
+    if cloud and detect:
+        threading.Thread(target=_mode_poll, name="mode", daemon=True).start()
 
     def _power_watch():
         """供电不足/过热降频时提醒一句（树莓派会从 1.8GHz 掉到 600MHz，画面立刻卡）。"""
@@ -515,26 +522,17 @@ def main():
 
     threading.Thread(target=_power_watch, name="power", daemon=True).start()
 
-    def _push_mode(which):
-        """把本端选的模式告诉电脑端（/mode）。启动时和点按钮时都走这里。"""
-        def _req():
-            try:
-                import urllib.request as _ur
-                url = (args.server_url or "").rstrip("/") + f"/mode?top={which}"
-                _ur.urlopen(url, timeout=3).read()
-            except Exception:
-                pass
-        threading.Thread(target=_req, daemon=True).start()
-
-    if getattr(args, "top_mode", None):      # 开机选择页选了模式：先告诉服务端
-        _push_mode(top_mode["where"])
-
     def _set_mode(which):
         """树莓派屏幕上点「云端」「本地」：立刻生效，再异步通知电脑端。"""
+        nonlocal generation, requested_mode
+        if not cloud or which == top_mode["where"]:
+            return
+        requested_mode = which
+        generation += 1
+        wake_poll.set()
         top_mode["where"] = which
         label = "本地（树莓派算）" if which == "edge" else "云端（电脑算）"
         print(f"[模式] 顶部计圈 → {label}", flush=True)
-        _push_mode(which)
 
     last_reconnect = 0.0        # 上次尝试重连识别服务的时间
     prof_body = prof_draw = 0.0  # 主循环体 / 画屏 累计耗时（定位帧率瓶颈用）
@@ -569,6 +567,12 @@ def main():
         else:
             print(f"[录像] 没录成：{result.get('message')}", flush=True)
 
+    area_frames = OrderedDict()
+    last_area_time = 0.0
+    last_mode = top_mode["where"]
+    base_seen = False
+    support_seen = False
+    gate_since = None
     side_log_at = 0.0           # 上次打印罗盘环状得分的时间
     side_log_label = None       # 上次打印的判定（变化时立刻打）
     overall_verdict = None      # 总判定结果（点"判定"按钮后才有值）
@@ -638,6 +642,8 @@ def main():
                     if frame is None:
                         print(f"读取画面失败（{grabber.error or '相机没有输出'}）")
                         break
+                    if not fresh:
+                        continue
                     frame_count += 1
                     if frame_count <= args.warmup or float(frame[::8, ::8].mean()) < 12:
                         continue
@@ -700,10 +706,11 @@ def main():
 
                 # ---------------- 零件：每 --yolo-interval 帧跑一次 YOLO + 每帧卡尔曼预测 ----
                 submitted_now = False
+                hands = []
                 hands_kp = []
                 stage_num = stage_number(stage_result, assembled_step)
                 tray_names = set()
-                area_gate = screw_gate = False
+                screw_gate = False
                 _zone_mat = tracker_zones.region("物料区")
                 hud_rows = []
                 hud_step = "待识别"
@@ -761,10 +768,6 @@ def main():
                             _cy = (_b[1] + _b[3]) * 0.5
                             if mx_ <= _cx <= mx_ + mw_ and my_ <= _cy <= my_ + mh_:
                                 tray_names.add(_d["name"])
-                    # 完整性：罗盘还在料盘上时才测
-                    area_gate = "compass" in tray_names
-                    # 计圈：支撑杆已经从料盘拿走、罗盘还在料盘上（正在装支撑杆）
-                    screw_gate = ("compass" in tray_names and "support" not in tray_names)
                     # ---- 手部：肤色分割 + 卡尔曼跟踪，并把"手在各区域的占比"写回区域状态 ----
                     hands = []
                     keypoints = []
@@ -824,33 +827,29 @@ def main():
                     zone_asm = (tuple(args.stage_region) if args.stage_region
                                 else tracker_zones.region("装配区"))
 
-                    def _in_asm(box):
-                        if zone_asm is None:
-                            return False
-                        ax_, ay_, aw_, ah_ = zone_asm
-                        cx_ = (box[0] + box[2]) * 0.5
-                        cy_ = (box[1] + box[3]) * 0.5
-                        return ax_ <= cx_ <= ax_ + aw_ and ay_ <= cy_ <= ay_ + ah_
-
                     asm_parts = [d for d in detections
-                                 if not d.get("predicted") and _in_asm(d["box"])]
+                                 if not d.get("predicted") and in_zone(d["box"], zone_asm)]
                     top_on = any(d["name"] == "top" for d in asm_parts)
                     asm_compass = next((d for d in asm_parts if d["name"] == "compass"), None)
-                    # 料盘上的罗盘也判（装之前看最清楚），装配区里优先
-                    if asm_compass is None and _zone_mat is not None:
-                        mx_, my_, mw_, mh_ = _zone_mat
-                        for _d in detections:
-                            if _d.get("predicted") or _d["name"] != "compass":
-                                continue
-                            _b = _d["box"]
-                            _cx = (_b[0] + _b[2]) * 0.5
-                            _cy = (_b[1] + _b[3]) * 0.5
-                            if mx_ <= _cx <= mx_ + mw_ and my_ <= _cy <= my_ + mh_:
-                                asm_compass = _d
-                                break
+                    if "compass" in tray_names:
+                        side_result = None
+                    if "base" in tray_names:
+                        base_seen = False
+                    elif any(d["name"] == "base" for d in asm_parts):
+                        base_seen = True
+                    support_seen |= "support" in tray_names
+                    ready = (base_seen and zone_asm is not None and "compass" in tray_names
+                             and "support" not in tray_names and not top_on
+                             and (support_seen or any(d["name"] == "support" for d in asm_parts)
+                                  or stage_number(stage_result) == 1))
+                    if not ready:
+                        gate_since = None
+                    elif gate_since is None:
+                        gate_since = time.monotonic()
+                    screw_gate = gate_since is not None and time.monotonic()-gate_since >= 0.3
                     # 顶盖还没盖上的时候判一次，判出来就**锁住**：
                     # 顶盖一盖上罗盘看不见了，提示不能跟着消失
-                    if not top_on and asm_compass is not None:
+                    if not top_on and asm_compass is not None and not hands and "compass" not in tray_names:
                         label, ratio = compass_side(view, asm_compass["box"])
                         if label is not None:
                             side_result = (label, ratio)
@@ -862,356 +861,224 @@ def main():
                                 print(f"[罗盘] {'正面' if label == 'front' else '反面'}"
                                       f"（环状得分 {ratio:.2f}）", flush=True)
 
-                # ---- 顶部零件红点计圈（端侧模式才算；服务端模式由电脑算）----
-                if top_mode["where"] == "edge":
-                    top_box = next((d["box"] for d in detections
-                                    if d["name"] == "top" and not d.get("predicted")),
-                                   None)
-                    if top_box is not None:
-                        st_top = top_edge.update(view, top_box)
-                        now_top = time.time()
-                        if st_top["seen"] and now_top - top_log_at >= 2.0:
-                            top_log_at = now_top
-                            print(f"[顶部计圈]（端侧）{st_top['turns']:.2f}/"
-                                  f"{st_top['target']:g} 圈（红点 r={st_top['radius']:.0f}px，"
-                                  f"耗时 {st_top['cost_ms']:.2f} ms）", flush=True)
+                hand_present = bool(hands)
+                if (area_check is not None and integrity_locked is None
+                        and (area_check.calibrated or area_check.calibrating)):
+                    if time.monotonic()-last_area_time > 1.5:
+                        area_check.interrupt()
+                    if submitted_now and last_source is not None:
+                        remote = tracker_parts.runner.remote
+                        source = last_source
+                        if remote is not None and remote.wire_format == "binary":
+                            # HTTP 推理返回早先的检测。用对应帧的原始裁剪图，每帧最多量一次。
+                            if submit_seq:
+                                area_frames[submit_seq] = (time.monotonic(), last_source.copy())
+                            while len(area_frames) > max(8, args.http_window + 2):
+                                area_frames.popitem(last=False)
+                            stamp, source = area_frames.pop(remote.consumed_seq, (0, None))
+                            if time.monotonic()-stamp > args.result_hold:
+                                source = None
+                        if source is not None:
+                            inspect_tray(area_check, source, tracker_parts.observations,
+                                         _zone_mat, last_offset, hands)
+                            last_area_time = time.monotonic()
+
+                mode = top_mode["where"]
+                if mode != last_mode:
+                    top_edge.reset()
+                    placement.reset()
+                    overall_verdict = None
+                    last_mode = mode
+                remote_top = cloud_state
+                cloud_fresh = (remote_top.get("cycle") == generation
+                         and time.monotonic()-remote_top.get("received", 0) < 1.5)
+                top_mode["turns"] = remote_top.get("turns", 0) if cloud_fresh else 0
+                top_mode["target"] = remote_top.get("target", 2.0)
+                if mode == "edge":
+                    parts = [(d["name"], d["box"]) for d in asm_parts
+                             if submitted_now or d["name"] == "top"]
+                    top_box = placement.select(parts, zone_asm)
+                    top_edge.update(view, top_box)
+                top_done = top_edge.done if mode == "edge" else cloud_fresh and remote_top.get("done", False)
+                if overall_verdict == "合格" and (not top_done or not side_result
+                                                 or side_result[0] != "front" or stage_num < 3):
+                    overall_verdict = None
 
                 # ---- 触摸按钮 + 支撑杆计转（本机逻辑，不走网络）----
-                    if touch is not None and screw is not None:
-                        # 按钮画在屏幕的 HUD 上，直接用屏幕坐标判定
-                        _lay = hud.layout(scr_w, scr_h)
-                        bx1, by1, bw_, bh_ = _lay["button"]
-                        bx2, by2 = bx1 + bw_, by1 + bh_
-                        rx1, ry1, rw_, rh_ = _lay["button_reset"]
-                        rx2, ry2 = rx1 + rw_, ry1 + rh_
-                        sx1, sy1, sw_, sh_ = _lay["button_start"]
-                        sx2, sy2 = sx1 + sw_, sy1 + sh_
-                        fx1, fy1, fw_, fh_ = _lay["button_finish"]
-                        fx2, fy2 = fx1 + fw_, fy1 + fh_
-                        jx1, jy1, jw_, jh_ = _lay["button_judge"]
-                        jx2, jy2 = jx1 + jw_, jy1 + jh_
-                        vx_r, vy_r, vw_r, vh_r = _lay["button_record"]
-                        vx_r2, vy_r2 = vx_r + vw_r, vy_r + vh_r
-                        ax_r, ay_r, aw_r, ah_r = _lay["button_reset_all"]
-                        ax_r2, ay_r2 = ax_r + aw_r, ay_r + ah_r
-                        qx_r, qy_r, qw_r, qh_r = _lay["button_qc"]
-                        qx_r2, qy_r2 = qx_r + qw_r, qy_r + qh_r
-                        ex1, ey1, ew_, eh_ = _lay["button_exit"]
-                        ex2, ey2 = ex1 + ew_, ey1 + eh_
-                        cx1, cy1, cw_, ch_ = _lay["top_cloud"]
-                        lx1, ly1, lw_, lh_ = _lay["top_local"]
-                        cx2, cy2 = cx1 + cw_, cy1 + ch_
-                        lx2, ly2 = lx1 + lw_, ly1 + lh_
-                        screw_rect = (bx1, by1, bx2, by2)  # 兼容旧变量
-                        for tx, ty, pressed in touch.poll():
-                            if not pressed:
-                                continue
-                            if (ex1 <= tx <= ex2 and ey1 <= ty <= ey2):
-                                print("[退出] 点了「退出」", flush=True)
-                                raise SystemExit(0)
-                            if cx1 <= tx <= cx2 and cy1 <= ty <= cy2:
-                                _set_mode("server")
-                                continue
-                            if lx1 <= tx <= lx2 and ly1 <= ty <= ly2:
-                                _set_mode("edge")
-                                continue
-                            if rx1 <= tx <= rx2 and ry1 <= ty <= ry2:
-                                if area_check is not None:
-                                    area_check.reset_calibration()
-                                    print("[缺陷] 手动重置标定：接下来 10 帧重新取基准",
-                                          flush=True)
-                                continue
-                            if sx1 <= tx <= sx2 and sy1 <= ty <= sy2:
-                                if not screw_gate:
-                                    print(f"[螺丝] 料盘上：{sorted(tray_names) or '空'}，"
-                                          f"计圈条件：支撑杆已拿走、罗盘还在料盘",
-                                          flush=True)
-                                elif not screw.running:
-                                    screw.start()
-                                    if rod_dot is not None:
-                                        rod_dot.reset()
-                                    print("[螺丝] 开始装配：统计圈数，目标 ≥ "
-                                          f"{screw.min_turns:g} 圈", flush=True)
-                                continue
-                            if qx_r <= tx <= qx_r2 and qy_r <= ty <= qy_r2:
-                                # 完整性检验结束：把当前结论锁下来（一按就出结果）
-                                if (area_check is not None and area_check.calibrated
-                                        and area_check.judged > 0):
-                                    integrity_locked = (bool(area_check.ok),
-                                                        float(area_check.ratio))
-                                    print(f"[质检] 完整性 {area_check.describe()} → 已锁定",
-                                          flush=True)
-                                else:
-                                    integrity_locked = None
-                                    print("[质检] 还没测到完整性（罗盘不在料盘或刚重置）",
-                                          flush=True)
-                                continue
-                            if ax_r <= tx <= ax_r2 and ay_r <= ty <= ay_r2:
-                                # 一键回到初始状态
-                                assembled_step = 0
-                                stage_history.clear()
-                                last_model_ts = 0.0
-                                if part_counter is not None:
-                                    part_counter.reset()
-                                stage_result = None
-                                side_result = None
+                if touch is not None and screw is not None:
+                    # 按钮画在屏幕的 HUD 上，直接用屏幕坐标判定
+                    _lay = hud.layout(scr_w, scr_h)
+                    bx1, by1, bw_, bh_ = _lay["button"]
+                    bx2, by2 = bx1 + bw_, by1 + bh_
+                    rx1, ry1, rw_, rh_ = _lay["button_reset"]
+                    rx2, ry2 = rx1 + rw_, ry1 + rh_
+                    sx1, sy1, sw_, sh_ = _lay["button_start"]
+                    sx2, sy2 = sx1 + sw_, sy1 + sh_
+                    fx1, fy1, fw_, fh_ = _lay["button_finish"]
+                    fx2, fy2 = fx1 + fw_, fy1 + fh_
+                    jx1, jy1, jw_, jh_ = _lay["button_judge"]
+                    jx2, jy2 = jx1 + jw_, jy1 + jh_
+                    vx_r, vy_r, vw_r, vh_r = _lay["button_record"]
+                    vx_r2, vy_r2 = vx_r + vw_r, vy_r + vh_r
+                    ax_r, ay_r, aw_r, ah_r = _lay["button_reset_all"]
+                    ax_r2, ay_r2 = ax_r + aw_r, ay_r + ah_r
+                    qx_r, qy_r, qw_r, qh_r = _lay["button_qc"]
+                    qx_r2, qy_r2 = qx_r + qw_r, qy_r + qh_r
+                    ex1, ey1, ew_, eh_ = _lay["button_exit"]
+                    ex2, ey2 = ex1 + ew_, ey1 + eh_
+                    cx1, cy1, cw_, ch_ = _lay["top_cloud"]
+                    lx1, ly1, lw_, lh_ = _lay["top_local"]
+                    cx2, cy2 = cx1 + cw_, cy1 + ch_
+                    lx2, ly2 = lx1 + lw_, ly1 + lh_
+                    screw_rect = (bx1, by1, bx2, by2)  # 兼容旧变量
+                    for tx, ty, pressed in touch.poll():
+                        if not pressed:
+                            continue
+                        if (ex1 <= tx <= ex2 and ey1 <= ty <= ey2):
+                            print("[退出] 点了「退出」", flush=True)
+                            raise SystemExit(0)
+                        if cx1 <= tx <= cx2 and cy1 <= ty <= cy2:
+                            _set_mode("server")
+                            continue
+                        if lx1 <= tx <= lx2 and ly1 <= ty <= ly2:
+                            _set_mode("edge")
+                            continue
+                        if rx1 <= tx <= rx2 and ry1 <= ty <= ry2:
+                            if area_check is not None:
+                                integrity_locked = overall_verdict = None
+                                area_frames.clear()
+                                area_check.reset_calibration()
+                                print(f"[缺陷] 请放置合格标准件，采集 {args.part_calib} 帧",
+                                      flush=True)
+                            continue
+                        if sx1 <= tx <= sx2 and sy1 <= ty <= sy2:
+                            if not screw_gate:
+                                print(f"[螺丝] 料盘上：{sorted(tray_names) or '空'}，"
+                                      f"计圈条件：支撑杆已拿走、罗盘还在料盘",
+                                      flush=True)
+                            elif not screw.running:
                                 overall_verdict = None
-                                integrity_locked = None
-                                area_ng_streak = side_ng_streak = 0
-                                area_ng_max = side_ng_max = 0
-                                if area_check is not None:
-                                    area_check.reset_calibration()
-                                if screw is not None:
-                                    screw.reset()
+                                screw.start()
                                 if rod_dot is not None:
                                     rod_dot.reset()
-                                force_initial_until = time.time() + 4.0
-                                if screen_rec.running:
-                                    recording = False
-                                    import threading as _th2
-                                    _th2.Thread(target=_rec_stop, daemon=True).start()
-                                print("[重置] 已回到初始状态（步骤 0、重新标定完整性、"
-                                      "计圈清零）", flush=True)
-                                continue
-                            if vx_r <= tx <= vx_r2 and vy_r <= ty <= vy_r2:
-                                # 录的是**屏幕本身**：画面 + 检测框 + 面板 + 按钮
-                                if recording or screen_rec.running:
-                                    recording = False
-                                    import threading as _th
-                                    _th.Thread(target=_rec_stop, daemon=True).start()
-                                    print("[录像] 停止录制，正在传到电脑…", flush=True)
-                                else:
-                                    recording = True      # 先亮起来，后台等编码器就绪
-                                    import threading as _th
-                                    _th.Thread(target=_rec_start, daemon=True).start()
-                                continue
-                            if jx1 <= tx <= jx2 and jy1 <= ty <= jy2:
-                                stage_num = stage_number(stage_result)
-                                if tracker_parts is not None and stage_num >= 3:
-                                    label = check_tray("step3", detections, tracker_parts.names, _zone_mat)
-                                    stage_num = stage_number({"label": label})
-                                # 只看**按下这一刻**的最终状态：完整性合格、罗盘正面、步骤到 step3
-                                bad = []
-                                if integrity_locked is not None:
-                                    if not integrity_locked[0]:
-                                        bad.append(f"完整性不合格 "
-                                                   f"{integrity_locked[1]*100:+.1f}%")
-                                elif (area_check is None or not area_check.calibrated
-                                        or area_check.judged <= 0):
-                                    bad.append("完整性还没测到")
-                                elif not area_check.ok:
-                                    bad.append(f"完整性不合格 {area_check.ratio*100:+.1f}%")
-                                if side_result is None:
-                                    bad.append("没看到罗盘")
-                                elif side_result[0] != "front":
-                                    bad.append("罗盘装反")
-                                if stage_num < 3:
-                                    bad.append("当前步骤未确认" if stage_num < 0 else f"步骤只到 step{stage_num}")
-                                if bad:
-                                    overall_verdict = "不合格"
-                                    print(f"[判定] 不合格：{'；'.join(bad)}", flush=True)
-                                else:
-                                    overall_verdict = "合格"
-                                    print("[判定] 合格：完整性/罗盘/步骤 step3 都对",
-                                          flush=True)
-                                continue
-                            if fx1 <= tx <= fx2 and fy1 <= ty <= fy2:
-                                if screw.running:
-                                    screw.finish()
-                                    print(f"[螺丝] 结束结算：{screw.describe()}",
-                                          flush=True)
-                                continue
-                    # 把"盘心/杆心"喂给计转（只在装配区里找；region 可能还没算，自己取一次）
-                if screw is not None:
-                    screw.pivot = screw.rod_point = None
-                    zone_rect = (tuple(args.stage_region) if args.stage_region
-                                 else tracker_zones.region("装配区"))
-                    if zone_rect is not None:
-                        ax_, ay_, aw_, ah_ = zone_rect
-                        for det in detections:
-                            if det.get("predicted"):
-                                continue
-                            bx1, by1, bx2, by2 = det["box"]
-                            cx_, cy_ = (bx1 + bx2) * 0.5, (by1 + by2) * 0.5
-                            if not (ax_ <= cx_ <= ax_ + aw_ and ay_ <= cy_ <= ay_ + ah_):
-                                continue
-                            if det["name"] == "base" and screw.pivot is None:
-                                screw.pivot = (cx_, cy_)
-                            elif det["name"] == "support":
-                                screw.rod_point = (cx_, cy_)
-                # 计转交给手部关键点：手掌方向跟着手转，比找杆/框心稳
-                if screw is not None and screw.running and hands_kp:
-                    screw.update_hand(hands_kp[0], now=time.time())
-                if False and screw is not None and screw.running:
-                    # ROI 选择顺序（这是之前圈数一直 0 的根因：support 常常检不到）：
-                    #   ① 命令行固定的 --screw-roi
-                    #   ② 装配区里的 base（杆是拧在盘上的，盘框稳定得多）
-                    #   ③ support 框
-                    # 默认只用**装配区中心**那一块：杆就拧在那里，位置固定，
-                    # 不依赖任何检测框（实测 support 经常检不到，框一丢圈数就停）。
-                    target = None
-                    # 会话开始后 ROI **定死**：检测框每帧都抖，ROI 跟着抖会被当成"转动"，
-                    # 这正是"有时候准有时候不准"的原因。第一次算出来就锁住。
-                    if screw_roi_lock is not None:
-                        target = {"box": screw_roi_lock}
-                    elif args.screw_roi:
-                        rx, ry, rw, rh = args.screw_roi
-                        target = {"box": (rx, ry, rx + rw, ry + rh)}
-                    elif region is not None:
-                        # 优先用**装配区里的 base 框**：杆就拧在盘上，这块平均只有 110px，
-                        # 里面几乎只有杆在动 —— 整个装配区做 ROI 会被静止的托盘稀释，
-                        # 实测整区置信度只有 1.15，转起来也测不到。
-                        ax, ay, aw, ah = region
-                        for det in detections:
-                            if det["name"] not in ("base", "support"):
-                                continue
-                            bx1, by1, bx2, by2 = det["box"]
-                            cx_, cy_ = (bx1 + bx2) / 2, (by1 + by2) / 2
-                            if ax <= cx_ <= ax + aw and ay <= cy_ <= ay + ah:
-                                # 用检测框尺寸，但**以装配台中心对齐**：ROI 中心必须
-                                # 正好是转轴，否则算出来的角度会跟着摆动
-                                half = max(bx2 - bx1, by2 - by1) * 0.5 / args.screw_roi_ratio
-                                tcx, tcy = ax + aw / 2, ay + ah / 2
-                                target = {"box": (tcx - half, tcy - half,
-                                                  tcx + half, tcy + half)}
-                                break
-                        if target is None:
-                            # 兜底：以**装配台中心**为质心裁一个 1:1 方框（ROI 中心=转轴）
-                            side = int(min(aw, ah) * args.screw_roi_ratio)
-                            cx_, cy_ = ax + aw // 2, ay + ah // 2
-                            target = {"box": (cx_ - side // 2, cy_ - side // 2,
-                                              cx_ + side // 2, cy_ + side // 2)}
-                    if target is not None and screw_roi_lock is None:
-                        screw_roi_lock = tuple(target["box"])
-                    if target is not None:
-                        sx1, sy1, sx2, sy2 = target["box"]
-                        pad = int(max(sx2 - sx1, sy2 - sy1) * 0.15)
-                        roi = view[max(0, int(sy1) - pad):int(sy2) + pad,
-                                   max(0, int(sx1) - pad):int(sx2) + pad]
-                        before = screw.state
-                        screw.update(roi)
-                        # 每 0.5 秒打一行诊断：这一帧转了多少、置信度多少、累计多少
-                        if now_stage - getattr(args, "_dbg", 0) > 0.5:
-                            try:
-                                args._dbg = now_stage
-                            except Exception:
-                                pass
-                            delta_now = screw.angle if screw.angle is not None else 0.0
-                            tip = getattr(screw, "_tip", None)
-                            center = getattr(screw, "center", None)
-                            tip_txt = (f"tip({tip[0]:.0f},{tip[1]:.0f})" if tip else "tip(-)")
-                            c_txt = (f"c({center[0]:.0f},{center[1]:.0f})" if center else "c(roi)")
-                            print(f"[螺丝] {tip_txt} {c_txt} Δ{delta_now:+.1f}° "
-                                  f"turns {screw.turns:.2f}", flush=True)
-                        if screw.state != before and screw.state in (OK, NG):
-                            print(f"[螺丝] 停手：{screw.describe()}", flush=True)
-                # ---- 缺陷识别 1：compass 面积（偏导 → 轮廓 → 面积 → 和基准比）----
-                # 什么时候测：只看**料盘上还有没有 compass**（area_gate），
-                # 不再看阶段号；手挡住零件时不量（实测会偏小 9.7%）。
-                # 手在不在画面里：看 MediaPipe 的手框（cls=4 或尾部 6 字节），
-                # 不能用 remote.hand —— 那个是**阶段模型**的结果，只要有阶段就一直为真，
-                # 结果面积检测全被跳过（"完整性一直不显示"就是这个原因）
-                hand_present = bool(
-                    tracker_parts is not None
-                    and (getattr(tracker_parts, "hand_box", None) is not None
-                         or (tracker_parts.runner.remote is not None
-                             and tracker_parts.runner.remote.hand_box is not None)))
-                if hand_present:
-                    area_visible = False
-                if (area_check is not None and submitted_now and last_source is not None
-                        and not hand_present and area_gate):
-                    # 只量**料盘上**那颗罗盘：手拿的、装配区那颗都不参与。
-                    # 之前取"第一个 compass 检测"，两个罗盘轮换着量，读数就跳 9%。
-                    target = None
-                    _tcands = [d for d in detections
-                               if d["name"] == "compass" and not d.get("predicted")]
-                    if _tcands:
-                        if _zone_mat is not None:
-                            mx_, my_, mw_, mh_ = _zone_mat
-
-                            def _in_tray(_d):
-                                _b = _d["box"]
-                                return (mx_ <= (_b[0] + _b[2]) * 0.5 <= mx_ + mw_
-                                        and my_ <= (_b[1] + _b[3]) * 0.5 <= my_ + mh_)
-
-                            _tray = [d for d in _tcands if _in_tray(d)]
-                            target = _tray[0] if _tray else _tcands[0]
-                        else:
-                            target = _tcands[0]
-                    area_visible = False
-                    part = None
-                    if target is not None:
-                        # 框是 view 坐标，先换回"模型看到的那张裁剪图"的坐标再量
-                        ox, oy = last_offset
-                        bx1, by1, bx2, by2 = target["box"]
-                        box_crop = ((bx1 - ox) / last_scale, (by1 - oy) / last_scale,
-                                    (bx2 - ox) / last_scale, (by2 - oy) / last_scale)
-                        # 第二版量法：亮区分割 + 亚像素面积 m00。
-                        # 阈值只在第一次量到时定死，之后不跟光照/EXIF 变，读数才不跳。
-                        part = measure_part(last_source, box_crop,
-                                            thr=getattr(area_check, "thr", None))
-                        if part is not None:
-                            # 只在零件摆到"标定位置 ±10%"时才判、才显示；
-                            # 拿在手上/路过画面的那些帧既不量也不显示。
-                            in_pos = area_check.check_position(part["center"],
-                                                               last_source.shape)
-                            if in_pos is False:
-                                part = None
-                            elif getattr(area_check, "thr", None) is None:
-                                area_check.thr = part["thr"]        # 阈值定死
-                    if part is not None:
-                        if True:
-                            was_ok = area_check.ok
-                            area_check.push(part["area"])
-                            area_visible = True
-                            if area_check.calibrated and area_check.judged > 0:
-                                area_ng_streak = (0 if area_check.ok
-                                                  else area_ng_streak + 1)
-                                area_ng_max = max(area_ng_max, area_ng_streak)
-                            # 每 2 秒打一行实测值：判定不动时也能看到到底量到了什么
-                            now_area = time.time()
-                            if now_area - last_area_log >= 2.0 and area_check.calibrated:
-                                try:
-                                    # 调试图：左边原窗口+轮廓，右边边缘二值图，方便人眼挑错
-                                    wx, wy, ww, wh = part["window"]
-                                    win = last_source[wy:wy + wh, wx:wx + ww].copy()
-                                    # 画"材料掩膜"的轮廓（就是实际参与面积的那块），
-                                    # 不再画边缘带的外沿（会整体偏外 2~3px）
-                                    mat = part.get("mask")
-                                    if mat is not None:
-                                        cnts, _ = cv2.findContours(mat, cv2.RETR_EXTERNAL,
-                                                                   cv2.CHAIN_APPROX_SIMPLE)
-                                        cv2.drawContours(win, cnts, -1, (0, 255, 0), 2)
-                                    cv2.putText(win, f"area {part['area']:.0f}",
-                                                (6, 20), cv2.FONT_HERSHEY_SIMPLEX,
-                                                0.55, (0, 255, 0), 1, cv2.LINE_AA)
-                                    mask = part.get("mask")
-                                    if mask is not None:
-                                        mask_bgr = cv2.cvtColor(mask, cv2.COLOR_GRAY2BGR)
-                                        hh = max(win.shape[0], mask_bgr.shape[0])
-                                        ww2 = win.shape[1] + mask_bgr.shape[1] + 8
-                                        canvas = np.zeros((hh, ww2, 3), np.uint8)
-                                        canvas[:win.shape[0], :win.shape[1]] = win
-                                        canvas[:mask_bgr.shape[0],
-                                               win.shape[1] + 8:] = mask_bgr
-                                    else:
-                                        canvas = win
-                                    cv2.imwrite("/tmp/area_debug.jpg", canvas,
-                                                [int(cv2.IMWRITE_JPEG_QUALITY), 88])
-                                except Exception:
-                                    pass
-                                last_area_log = now_area
-                                print(f"[缺陷] 实测面积 {area_check.area:.0f}"
-                                      f"（基准 {area_check.ref:.0f}，"
-                                      f"Δ {area_check.ratio*100:+.1f}%，"
-                                      f"{'合格' if area_check.ok else '不合格'}）",
+                                print("[螺丝] 开始装配：统计圈数，目标 ≥ "
+                                      f"{screw.min_turns:g} 圈", flush=True)
+                            continue
+                        if qx_r <= tx <= qx_r2 and qy_r <= ty <= qy_r2:
+                            # 完整性检验结束：把当前结论锁下来（一按就出结果）
+                            if (area_check is not None and area_check.calibrated
+                                    and area_check.ok is not None):
+                                area_frames.clear()
+                                integrity_locked = (bool(area_check.ok),
+                                                    float(area_check.ratio))
+                                print(f"[质检] 完整性 {area_check.describe()} → 已锁定",
                                       flush=True)
-                            if (area_check.calibrated and area_check.ok != was_ok
-                                    and area_check.judged > 0):
-                                tag = "合格" if area_check.ok else "不合格"
-                                print(f"[缺陷] compass 轮廓面积 {area_check.area:.0f}"
-                                      f"（基准 {area_check.ref:.0f}，"
-                                      f"误差 {area_check.ratio*100:+.1f}%）→ {tag}", flush=True)
+                            else:
+                                integrity_locked = None
+                                print("[质检] 还没测到完整性（罗盘不在料盘或刚重置）",
+                                      flush=True)
+                            continue
+                        if ax_r <= tx <= ax_r2 and ay_r <= ty <= ay_r2:
+                            # 一键回到初始状态
+                            generation += 1
+                            wake_poll.set()
+                            top_edge.reset()
+                            placement.reset()
+                            top_mode["turns"] = 0.0
+                            top_done = False
+                            base_seen = support_seen = False
+                            gate_since = None
+                            assembled_step = 0
+                            stage_history.clear()
+                            last_model_ts = 0.0
+                            if part_counter is not None:
+                                part_counter.reset()
+                            stage_result = None
+                            side_result = None
+                            overall_verdict = None
+                            integrity_locked = None
+                            side_ng_streak = 0
+                            side_ng_max = 0
+                            if area_check is not None:
+                                area_frames.clear()
+                                area_check.reset_product()
+                            if screw is not None:
+                                screw.reset()
+                            if rod_dot is not None:
+                                rod_dot.reset()
+                            force_initial_until = time.time() + 4.0
+                            if screen_rec.running:
+                                recording = False
+                                import threading as _th2
+                                _th2.Thread(target=_rec_stop, daemon=True).start()
+                            print("[重置] 已回到初始状态（步骤 0、保留标准件标定、"
+                                  "计圈清零）", flush=True)
+                            continue
+                        if vx_r <= tx <= vx_r2 and vy_r <= ty <= vy_r2:
+                            # 录的是**屏幕本身**：画面 + 检测框 + 面板 + 按钮
+                            if recording or screen_rec.running:
+                                recording = False
+                                import threading as _th
+                                _th.Thread(target=_rec_stop, daemon=True).start()
+                                print("[录像] 停止录制，正在传到电脑…", flush=True)
+                            else:
+                                recording = True      # 先亮起来，后台等编码器就绪
+                                import threading as _th
+                                _th.Thread(target=_rec_start, daemon=True).start()
+                            continue
+                        if jx1 <= tx <= jx2 and jy1 <= ty <= jy2:
+                            stage_num = stage_number(stage_result)
+                            if tracker_parts is not None and stage_num >= 3:
+                                label = check_tray("step3", detections, tracker_parts.names, _zone_mat)
+                                stage_num = stage_number({"label": label})
+                            # 质检锁定、两处净圈数、罗盘方向和当前步骤都要通过。
+                            bad = []
+                            if integrity_locked is not None:
+                                if not integrity_locked[0]:
+                                    bad.append(f"完整性不合格 "
+                                               f"{integrity_locked[1]*100:+.1f}%")
+                            else:
+                                bad.append("请先完成完整性质检并锁定")
+                            if screw.state != OK or args.screw_mode != "dot":
+                                bad.append("支撑杆实测圈数未确认")
+                            if not top_done:
+                                bad.append("顶盖圈数不足或云端结果已过期")
+                            if side_result is None:
+                                bad.append("没看到罗盘")
+                            elif side_result[0] != "front":
+                                bad.append("罗盘装反")
+                            if stage_num < 3:
+                                bad.append("当前步骤未确认" if stage_num < 0 else f"步骤只到 step{stage_num}")
+                            if bad:
+                                overall_verdict = "不合格"
+                                print(f"[判定] 不合格：{'；'.join(bad)}", flush=True)
+                            else:
+                                overall_verdict = "合格"
+                                print("[判定] 合格：完整性、罗盘、步骤和两处计圈均已通过",
+                                      flush=True)
+                            continue
+                        if fx1 <= tx <= fx2 and fy1 <= ty <= fy2:
+                            if screw.running:
+                                if args.screw_mode == "confirm":
+                                    screw.confirm_done()
+                                else:
+                                    screw.finish()
+                                print(f"[螺丝] 结束结算：{screw.describe()}",
+                                      flush=True)
+                            continue
+                # 只在开始与结束之间，使用当前原始相机帧。两种计数来源互斥。
+                if screw.running:
+                    if rod_dot is not None:
+                        now_dot = time.monotonic()
+                        if not screw_gate:
+                            rod_dot.pause()
+                        elif now_dot - rod_dot_ts >= 1.0 / max(1.0, args.rod_fps):
+                            rod_dot_ts = now_dot
+                            rod_dot.update(view, args.rod_roi or zone_asm, now_dot)
+                            screw.set_marker_angle(rod_dot.total_deg)
+                    elif args.screw_mode == "count":
+                        screw.update_hand(hands_kp[0] if screw_gate and hands_kp else [])
+
                 # 每一帧都入队（包括因为窗口满被背压丢掉、没发给电脑的那些）。
                 # 之前只存"发出去的帧"，链路一旦掉速，队列就被抽干 → 水位不足 → 画面卡住。
                 if sync_display:
@@ -1391,27 +1258,6 @@ def main():
                             detections = last_matched
                         sync_misses += 1
 
-                # ---- 红点偏心计圈：杆子上贴了红点，点绕轴心画圆，角度累加就是圈数 ----
-                if rod_dot is not None and screw is not None and screw_gate:
-                    now_dot = time.time()
-                    if now_dot - rod_dot_ts >= 1.0 / max(1.0, args.rod_fps):
-                        rod_dot_ts = now_dot
-                        rod_roi = tuple(args.rod_roi) if args.rod_roi else None
-                        res = rod_dot.update(view, rod_roi)
-                        rod_dot_last = res
-                        screw._accum = rod_dot.total_deg
-                        screw.turns = rod_dot.turns
-                        if screw.turns >= screw.min_turns and screw.state == RUNNING:
-                            screw.state = OK
-                            print(f"[红点] 够圈数：{rod_dot.describe()}", flush=True)
-                        if now_dot - getattr(rod_dot, "_last_log", 0.0) >= 2.0:
-                            rod_dot._last_log = now_dot
-                            dot_pos = (f" 点({int(rod_dot.dot[0])},{int(rod_dot.dot[1])})"
-                                       f" r{rod_dot_last.get('radius', 0):.0f}"
-                                       f" 轴心({int(rod_dot.center[0])},{int(rod_dot.center[1])})"
-                                       if rod_dot.dot and rod_dot.center else "")
-                            print(f"[红点] {rod_dot.describe()}{dot_pos}", flush=True)
-
                 if detect:
                     # 先占住状态栏区域拿到高度，区域标签与右上角提示据此避开顶部
                     status_height = 6
@@ -1519,7 +1365,7 @@ def main():
                 if detect:
                     # 状态栏用 cv2.putText（画不了中文），只放 ASCII 调试量；
                     # 左段是"画面/识别"，右段是"网络/服务"，右边右对齐不会被裁掉。
-                    if area_check is not None and area_check.calibrated:
+                    if area_check is not None and area_check.ok is not None:
                         status += (f" | cmp {area_check.ratio*100:+.1f}%"
                                    f" {'OK' if area_check.ok else 'NG'}")
                     if stage_result is not None:
@@ -1548,26 +1394,26 @@ def main():
                                      else stage_result["label"]))
                     hud_rows.append(("罗盘", "—" if side_result is None
                                      else ("正面" if side_result[0] == "front" else "装反")))
-                    if (area_check is not None and area_check.judged > 0 and area_visible):
-                        hud_verdict = (f"{'合格' if area_check.ok else '不合格'} "
-                                       f"{area_check.ratio*100:+.1f}%")
-                    elif area_check is not None and area_check.calibrated:
-                        hud_verdict = "—"
+                    if area_check is not None:
+                        hud_verdict = area_check.label()
                     # 面板里固定一行"完整性"：锁定了就显示锁定值，否则显示实时值
                     if integrity_locked is not None:
-                        hud_verdict = (f"{'合格' if integrity_locked[0] else '不合格'} "
+                        hud_verdict = (f"{'已锁定·合格' if integrity_locked[0] else '已锁定·不合格'} "
                                        f"{integrity_locked[1]*100:+.1f}%")
                     hud_rows.append(("完整性", hud_verdict or "—"))
                     if screw is not None:
                         # 圈数固定显示在右侧（没开始就写 —），不再时有时无
-                        hud_rows.append(("圈数",
+                        hud_rows.append(("圈数" if args.screw_mode == "dot" else "仅参考",
                                          (f"{screw.turns:.2f} / {screw.min_turns:g}"
                                           if screw.state != "idle" else "—")))
                     top_now = (top_edge.turns if top_mode["where"] == "edge"
                                else float(top_mode.get("turns") or 0.0))
                     top_target = (top_edge.target_turns if top_mode["where"] == "edge"
                                   else float(top_mode.get("target") or 2.0))
-                    hud_rows.append(("顶部计圈", f"{top_now:.2f} / {top_target:g}"))
+                    top_text = f"{top_now:.2f} / {top_target:g}"
+                    if mode == "server" and not cloud_fresh:
+                        top_text = "等待云端"
+                    hud_rows.append(("顶部计圈", top_text))
                     if overall_verdict:
                         hud_rows.append(("判定", overall_verdict))
                     hud_step = ("待识别" if stage_result is None
@@ -1726,6 +1572,8 @@ def main():
                 _tb.print_exc()
                 continue
     finally:
+        stop_poll.set()
+        wake_poll.set()
         if screen_rec.running:                     # 退出前收尾，别留坏文件
             _rec_stop()
         if grabber is not None:

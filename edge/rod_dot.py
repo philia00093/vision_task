@@ -1,32 +1,10 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""红点偏心旋转计圈：杆子转了多大角度。
-
-思路（为什么这次能成）
-----------------------
-杆子本身是圆的、没有纹理，之前用梯度直方图、极坐标相位相关、两端连线都试过，
-实测杆子转动时画面几乎不变（80 帧互相关 0.0°，置信度 30）—— 从上面看下去，
-一个光滑圆柱绕自己轴转，本来就看不出来。
-
-现在杆子上贴了**红点**：点在离轴心一段距离处，杆子一转，点就在画一个圆。
-所以只要：
-  1. 找到红点（HSV 红色阈值，两段色相 0~12 / 165~180）
-  2. 估出它在绕的那根轴心（用最近若干帧的点做最小二乘拟合圆心，比用检测框稳）
-  3. 算点相对轴心的角度，逐帧**解缠**累加
-就能得到杆子累计转过的角度，除以 360 就是圈数。
-
-鲁棒性
-------
-· 丢帧/遮挡：找不到红点就这一帧不算，角度停在那里，下次接上继续累加
-· 跳变：单帧 |Δ角度| > jump_deg（默认 120°）视为认错点，不计入
-· 轴心：点数不够（刚开始转）时用 ROI 中心，够了就换成拟合圆心
-"""
-
+"""固定标定轴心的偏心红点跟踪。只累计连续有效观测之间的有向角差。"""
 from __future__ import annotations
 
-import json
 import math
-import os
+from rotation import net_turns, sample
 import time
 from collections import deque
 
@@ -80,7 +58,7 @@ class RodDot:
         self.dir_sign = -1 if str(direction).lower().startswith("cc") else 1
         self.deadband = math.radians(abs(float(deadband_deg)))
         self.smooth = min(1.0, max(0.05, float(smooth)))      # 红点坐标平滑，压住抖
-        # 相位锁定环：小半径下逐帧角差全是噪声，改成跟踪"角速度"再积分
+        # 保留旧构造参数兼容已有调用，净角度只来自实测点。
         self.pll_k = float(pll_k)
         self.pll_b = float(pll_b)
         self.wmin = math.radians(abs(float(wmin_dps)))
@@ -102,7 +80,7 @@ class RodDot:
         self.speed = 0.0                # 最近一次的角度速度（deg/s），调试用
         self.angle_deg = 0.0            # 当前角（相对轴心）
         self.total_rad = 0.0            # 拧紧方向的累计角（只增不减）
-        self.loose_rad = 0.0            # 反方向（拧松）累计，只写日志用
+        self.loose_rad = 0.0            # 结算时扣除反向转角
         self.lost = 0                   # 连续找不到的帧数
         self.hits = 0
         self.skipped = 0                # 因跳变被丢掉的帧数
@@ -110,6 +88,9 @@ class RodDot:
 
     # ------------------------------------------------------------ 内部
     def reset(self) -> None:
+        self.phi = None
+        self.omega = self.angle_deg = 0.0
+        self.skipped = 0
         self.points.clear()
         self.track.clear()
         self.dot = None
@@ -118,8 +99,6 @@ class RodDot:
         self.last_angle = None
         self.last_time = None
         self.speed = 0.0
-        self.total_rad = 0.0
-        self.loose_rad = 0.0
         self.lost = 0
         self.hits = 0
 
@@ -136,94 +115,53 @@ class RodDot:
         return out
 
     # ------------------------------------------------------------ 对外
-    def update(self, image: np.ndarray, roi=None) -> dict:
-        """喂一帧（BGR），返回 {'ok','dot','center','angle_deg','total_deg','turns'}。
+    def pause(self):
+        self.last_time = self.last_angle = self.dot = self.phi = None
+        self.speed = self.omega = 0.0
+        self.lost += 1
+        return {"ok": False, "turns": self.turns, "total_deg": self.total_deg}
 
-        roi 是 (x, y, w, h)（全画面坐标）；给了就只看这一块，省算力也更稳。
-        """
-        if image is None or image.size == 0:
-            return {"ok": False}
-        ox = oy = 0
-        crop = image
-        if roi is not None:
-            rx, ry, rw, rh = (int(v) for v in roi)
-            rx = max(0, rx); ry = max(0, ry)
-            rw = min(rw, image.shape[1] - rx); rh = min(rh, image.shape[0] - ry)
-            if rw < 20 or rh < 20:
-                return {"ok": False}
-            crop = image[ry:ry + rh, rx:rx + rw]
-            ox, oy = rx, ry
-
+    def update(self, image, roi=None, now=None):
+        if image is None or not image.size:
+            return self.pause()
+        now = time.monotonic() if now is None else now
+        cx, cy = self.center
+        x, y, w, h = map(int, roi or (0, 0, image.shape[1], image.shape[0]))
+        x0, y0 = max(0, x), max(0, y)
+        if x+w <= x0 or y+h <= y0:
+            return self.pause()
+        crop = image[y0:y+h, x0:x+w]
+        if not crop.size:
+            return self.pause()
         blobs = self._blobs(red_mask(crop), self.min_radius, self.max_radius)
-        if not blobs:
-            self.lost += 1
-            self.omega *= 0.7                    # 丢帧：角速度衰减，别接着积分
-            # 丢太久（>0.6 秒）就别拿旧角度去续，接上时重新起算这一段
-            if self.last_time is not None and time.time() - self.last_time > 0.6:
-                self.last_angle = None
-            return {"ok": False, "total_deg": math.degrees(self.total_rad),
-                    "turns": abs(math.degrees(self.total_rad)) / 360.0,
-                    "lost": self.lost}
-
-        # 选点：优先离上一帧最近的那个（防串到别的红东西上），否则取最大的
-        chosen = blobs[0]
-        if self.dot is not None:
-            px, py = self.dot[0] - ox, self.dot[1] - oy
-            best = None
-            for blob in blobs:
-                d = ((blob[1] - px) ** 2 + (blob[2] - py) ** 2) ** 0.5
-                if best is None or d < best[0]:
-                    best = (d, blob)
-            if best is not None and best[0] <= self.gate_px:
-                chosen = best[1]
-
-        radius, bx, by = chosen
-        raw_dot = (bx + ox, by + oy)
-        if self.dot is None:
-            self.dot = raw_dot
-        else:                                                  # 一阶平滑，压检测抖动
-            a = self.smooth
-            self.dot = (self.dot[0] * (1 - a) + raw_dot[0] * a,
-                        self.dot[1] * (1 - a) + raw_dot[1] * a)
-        self.track.append(raw_dot)          # 原始点（不受平滑影响，重算更准）
-        self.points.append(self.dot)
+        candidates = [(r, (x0+u, y0+v)) for r, u, v in blobs
+                      if 3 <= math.hypot(x0+u-cx, y0+v-cy) <= self.gate_px]
+        if not candidates:
+            return self.pause()
+        if self.dot is None and len(candidates) > 1:
+            return self.pause()
+        radius, dot = min(candidates, key=lambda pair: math.dist(pair[1], self.dot or self.center))
+        if self.dot and abs(math.dist(dot, self.center)-math.dist(self.dot, self.center)) > max(
+                4, math.dist(self.dot, self.center)*0.35):
+            return self.pause()
+        angle = math.atan2(dot[1]-cy, dot[0]-cx)
+        self.gap_seconds = 0.6
+        if self.last_time is not None:
+            dt = now-self.last_time
+            delta = (angle-self.last_angle+math.pi) % math.tau-math.pi
+            if not 0 < dt <= self.gap_seconds or abs(delta) > min(self.jump_rad, self.max_speed*dt+0.1):
+                self.skipped += 1
+                self.pause()
+            else:
+                self.speed = math.degrees(delta*self.dir_sign/dt)
+        sample(self, angle, now)
+        self.angle_deg = math.degrees(angle)
+        self.dot = dot
         self.hits += 1
         self.lost = 0
-
-        cx, cy = self.center
-        angle = math.atan2(self.dot[1] - cy, self.dot[0] - cx)
-        now = time.time()
-        dt = None if self.last_time is None else min(max(now - self.last_time, 1e-3), 0.5)
-        if self.phi is None:
-            self.phi = angle
-            self.omega = 0.0
-        elif dt is not None:
-            pred = self.phi + self.omega * dt
-            err = angle - pred
-            while err > math.pi:
-                err -= 2.0 * math.pi
-            while err < -math.pi:
-                err += 2.0 * math.pi
-            self.phi = pred + self.pll_k * err
-            self.omega += self.pll_b * err / dt
-            signed = self.omega * self.dir_sign          # 拧紧方向为正
-            if signed > self.wmin:
-                self.total_rad += signed * dt
-                self.speed = math.degrees(signed)
-            elif signed < -self.wmin:
-                self.loose_rad += -signed * dt
-                self.speed = 0.0
-            else:
-                self.speed = 0.0
-        self.angle_deg = math.degrees(angle)
-        self.last_angle = angle
-        self.last_time = now
-        self._write_log(now, raw_dot, radius)
-        return {"ok": True, "dot": self.dot, "center": self.center,
-                "angle_deg": math.degrees(angle),
-                "total_deg": math.degrees(self.total_rad),
-                "turns": math.degrees(self.total_rad) / 360.0,
-                "radius": radius, "lost": 0}
+        self._write_log(now, dot, radius)
+        return {"ok": True, "dot": dot, "center": self.center, "angle_deg": self.angle_deg,
+                "total_deg": self.total_deg, "turns": self.turns, "radius": radius}
 
     def _write_log(self, now: float, raw_dot, radius: float) -> None:
         """把每帧的原始点/平滑点/轴心写进 jsonl，事后用来拟合真实圆心。"""
@@ -237,17 +175,17 @@ class RodDot:
                 "{\"t\": %.3f, \"raw\": [%.1f, %.1f], \"sm\": [%.1f, %.1f], "
                 "\"c\": [%.1f, %.1f], \"r\": %.1f, \"ang\": %.1f, \"tot\": %.1f}\n"
                 % (now, raw_dot[0], raw_dot[1], self.dot[0], self.dot[1],
-                   cx, cy, radius, self.angle_deg, math.degrees(self.total_rad)))
+                   cx, cy, radius, self.angle_deg, self.total_deg))
         except Exception:
             self.log_path = ""
 
     @property
     def total_deg(self) -> float:
-        return math.degrees(self.total_rad)
+        return math.degrees(self.total_rad - self.loose_rad)
 
     @property
     def turns(self) -> float:
-        return math.degrees(self.total_rad) / 360.0
+        return net_turns(self)
 
     def describe(self) -> str:
         return (f"红点 {self.hits} 帧 | 拧紧 {math.degrees(self.total_rad):.0f}° "

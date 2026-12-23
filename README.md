@@ -67,6 +67,19 @@ python -u server/monitor.py --host 0.0.0.0 --port 2000 --upstream http://127.0.0
 主界面底部按钮（从左到右）：`退出 开始 标定 结束 判定 录制 质检 重置`
 右侧面板：`计圈 [云端][本地]`、工位、步骤、罗盘、完整性、圈数、顶部计圈
 
+### 完整性和计圈操作
+
+1. **标定**。首次使用时把已确认完好的罗盘放在物料区固定位置，移开手，点「标定」。默认连续 10 个稳定样本后写入 `output/compass-reference.json`，保存面积、亮度阈值、中心和裁剪图尺寸。相机、光照、裁剪或摆放位置变化后重新标定。可用 `--part-profile` 指定文件，或用 `--part-area-ref` 指定已知基准面积。
+2. **质检**。放入待检罗盘，默认连续 15 次有效测量结论一致才显示结果，面积容差为 ±3%。手遮挡、位置异常、缺帧超时或结论改变会撤销尚未锁定的结果。罗盘取走前点「质检」锁定。换件时先点「重置」，保留标准件标定。
+3. **支撑杆**。先让相机看到料盘上的支撑杆。底座就位，取出支撑杆，罗盘留在料盘。等状态稳定后点「开始」，转完点「结束」。默认顺时针拧紧，净圈数至少 4.5。核对红点与画面中的轴心标记，必要时设置 `--rod-xy X Y`、`--rod-roi X Y W H` 和 `--rod-dir ccw`。只有 `--screw-mode dot` 提供自动判定所需的实测值。手部估算和人工确认仅供参考。
+4. **罗盘和顶盖**。先让装配区内的罗盘露出至少两次有效检测，确认正反后盖上顶盖。只计入罗盘安装位置附近的顶盖红点，默认目标 2 圈。反转扣除，遮挡期间不推算转角。切换计圈端会清零顶部数据，应在装罗盘前选择模式。
+5. **判定**。完整性已锁定且合格、装配区罗盘正面、当前已达 Step3、支撑杆已结束且达标、顶盖达标才通过。云端复位未确认或轮询超时，不能使用旧圈数。每件完成后点「重置」。
+
+云端启动需指定上传图坐标下的 `--stage-zone X Y W H`。本仓库部署示例使用 `60 62 344 344`，应根据现场校准。端侧使用原画面装配区。独立离线计圈工具 `edge/run_local.py` 使用 `zones.json` 或显式的 `--stage-region X Y W H`。请将根目录 `rotation.py` 与两端代码一起更新。
+
+验证命令为 `python -m unittest test_recognition test_inspection`。模拟轨迹用于逻辑回归，现场还需用已知圈数、标准件和缺损样件复核。
+
+
 界面显示在 **1024×600 窗口**里（截图/录屏都带 HUD）。
 如果树莓派没有桌面环境（Lite），启动脚本会退回直接写 `/dev/fb0`（`--fb /dev/fb0`），逻辑不变。
 
@@ -114,7 +127,7 @@ vision_task/
 | 文件 | 作用 / 关键逻辑 |
 |---|---|
 | `run_edge.py` | 入口：调 `edge/app.py main()`（cloud 和 local 用的是同一个入口、同一套逻辑） |
-| `app.py` | **主编排层**（~1700 行）。主循环：取帧 → 料盘区域 → 检测（YOLO/上传）→ 卡尔曼补框 → 手部/分区状态 → 罗盘正反 → 完整性 → 圈数 → HUD 合成 → 显示。含触摸按钮处理、录制、重置、判定、`_mode_poll`（每 3 秒读 `/mode`）、`_power_watch`（监测降频/欠压并打日志） |
+| `app.py` | **主编排层**（~1700 行）。主循环：取帧 → 料盘区域 → 检测（YOLO/上传）→ 卡尔曼补框 → 手部/分区状态 → 罗盘正反 → 完整性 → 圈数 → HUD 合成 → 显示。含触摸按钮处理、录制、重置、判定、`_mode_poll`（每 0.4 秒读 `/mode`）、`_power_watch`（监测降频/欠压并打日志） |
 | `args.py` | 所有命令行参数（相机、料盘、模型、节流、HUD、模式等） |
 | `constants.py` | 常量：区域判定阈值、颜色、模型默认路径、`BACKENDS`（含 `v4l2`，有 X 时避开 GStreamer） |
 | `camera.py` | 相机协商：先分辨率再 FOURCC=MJPG，避免回退 YUY2 掉到 5 fps |
@@ -130,7 +143,7 @@ vision_task/
 | `stage_parts.py` | 用零件类别判阶段的兜底规则 |
 | `stage_match.py` / `stage_worker.py` | 本地阶段匹配（SIFT/近邻模板，后台线程），服务端阶段模型不可用时的兜底 |
 | `defects.py` | **完整性**：`measure_part()` 亮区分割 + 连通块 + 亚像素面积 `m00`（阈值标定时定死，只量料盘上那颗罗盘）；**罗盘正反**：`compass_side()` HSV 红环判据（反面有环状红色区域） |
-| `rod_dot.py` / `screw.py` | 支撑杆红点偏心计圈（固定轴心 356,346、角度解缠、方向判定、PLL）；`screw` 负责目标圈数/停止/结算 |
+| `rod_dot.py` / `screw.py` | 支撑杆红点偏心计圈（固定轴心 356,346、角度解缠、反向扣除）；`screw` 负责目标圈数/停止/结算 |
 | `top_spin_edge.py` | **顶部零件（top）红点计圈（端侧）**：在 top 框里找红点，角度解缠累加，满 2 圈 `done=True`；`update_auto()` 还能不依赖检测框自己找红点 |
 | `hud.py` | 屏幕级 HUD 布局与绘制（1024×600）：右侧面板、底部按钮、`计圈 [云端][本地]` 两个模式按钮、退出按钮 |
 | `drawing.py` | 中文渲染（PIL，带缓存）、检测框/标签/状态栏绘制 |
@@ -156,14 +169,14 @@ vision_task/
 | `pipeline.py` | 有界 FIFO + 固定 worker + 丢过期帧，保证并发下的推理顺序和延迟 |
 | `model.py` | 模型加载与推理（YOLO `best_v2.pt`）；`STATE`（类别名等）、`LAST`（最近结果给监控台）、`MODEL_LOCK` 串行化、`infer_stage()` |
 | `hand_mp.py` | MediaPipe HandLandmarker（21 点 → 手框），单帧约 10ms |
-| `top_spin.py` | **顶部零件红点计圈（服务端）**：top 框里红色连通块 → 转轴=框中心滑动平均 → 角度解缠累加 → `turns`/`done`（默认目标 2 圈） |
+| `top_spin.py` | **顶部零件红点计圈（服务端）**：top 框里红色连通块 → 锁定转轴 → 角度解缠累加 → `turns`/`done`（默认目标 2 圈） |
 | `monitor.py` | 2000 端口监控台：后台采样线程拉 `/state` + `/frame.jpg`，网页显示实时画面+面板+曲线；`/` 是模式选择页、`/monitor` 是监控台；`/mode`、`/save` 代理到上游 |
 | `web.py` | 8080 端口的简易调试页（上传图片测 `/detect`、看状态） |
 
 ### 服务端一次请求的流程（二进制帧）
 1. `_handle_binary`：校验帧头/CRC → 解 JPEG
 2. `pipeline.run()`：进有界队列 → 推理线程执行 YOLO（`best_v2.pt`，imgsz 960）→ 结果按 seq 回填
-3. `POST_LOCK` 内依次：MediaPipe 手部（每 `--hand-every` 帧）→ 罗盘正反（`compass_side`）→ 顶部计圈（`TOP_SPIN.update`）→ 阶段模型（每 `--stage-every` 帧，缓存结果）
+3. `POST_LOCK` 内依次：MediaPipe 手部（每 `--hand-every` 帧）→ 罗盘正反（`compass_side`）→ 顶部计圈（`TOP_SPIN.update_frame`）→ 阶段模型（每 `--stage-every` 帧，缓存结果）
 4. `_remember` 更新 `LAST`（给 `/state` 和监控台）
 5. `wire.encode_result_frame` 组装 160 字节定长结果帧回包
 
@@ -184,7 +197,7 @@ vision_task/
 |---|---|---|
 | 帧↔框对齐 | 屏幕画面来自播放缓冲（`--dequeue-at 22`），框按 seq 取那一帧自己的结果；没结果才用卡尔曼预测（限 1.2 个框对角以内） | `edge/parts.py` `frame_detections()` |
 | 独立发送进程 | JPEG 编码+HTTP 收发在子进程，主循环不被抢 GIL | `edge/sender_proc.py` |
-| 完整性（第二版） | 只量料盘上的罗盘；亮区分割 + 连通块 + `m00` 亚像素面积；阈值标定定死；中位数窗口 + 迟滞 | `edge/defects.py` `measure_part()` |
+| 完整性（第二版） | 只量料盘上的罗盘；亮区分割 + 连通块 + `m00` 亚像素面积；阈值标定定死；连续确认 + 中位数 | `edge/defects.py` `measure_part()` |
 | 罗盘正反 | 反面有环状红色区域：HSV 红掩膜 → 最小外接圆 → 角度连贯/环带填充/孔/环心差/饱和度 S≥90 | `edge/defects.py` `compass_side()` |
 | 顶部红点计圈 | top 框内红点 → 绕框中心角度解缠累加，满 2 圈 done；端侧版同算法 | `server/top_spin.py`、`edge/top_spin_edge.py` |
 | 云端/本地切换 | 选择页决定；主界面 `计圈 [云端][本地]` 也能切；两端通过 `/mode` 同步（3 秒内） | `edge/launcher.py`、`server/service.py` |

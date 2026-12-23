@@ -34,6 +34,7 @@ from edge.camera import open_camera                              # noqa: E402
 from edge.drawing import draw_text_box, load_cjk_font, _measure_label  # noqa: E402
 from edge.framebuffer import FbWriter                            # noqa: E402
 from edge.grabber import FrameGrabber                            # noqa: E402
+from edge.zone_tracker import load_zones
 from edge.top_spin_edge import EdgeTopSpin                       # noqa: E402
 from edge.touch import TouchReader                               # noqa: E402
 
@@ -54,7 +55,17 @@ def main() -> int:
     parser.add_argument("--draw-fps", type=float, default=15.0)
     parser.add_argument("--no-touch", action="store_true")
     parser.add_argument("--seconds", type=float, default=0.0, help="调试用：跑多久退出（0=一直）")
+    parser.add_argument("--stage-region", type=int, nargs=4, metavar=("X", "Y", "W", "H"))
     args = parser.parse_args()
+    zones = load_zones(Path(__file__).resolve().parent.parent / "zones.json")
+    if args.stage_region:
+        x, y, w, h = args.stage_region
+        roi = (x, y, x+w, y+h)
+    elif zones:
+        roi = zones[0]
+    else:
+        parser.error("请指定 --stage-region X Y W H 或先在主程序中锁定装配区")
+
 
     cap, info = open_camera(args.camera, args.backend, args.width, args.height,
                             args.fps, args.fourcc, args.buffersize)
@@ -89,7 +100,7 @@ def main() -> int:
                 time.sleep(0.01)
                 continue
             frames += 1
-            st = spin.update_auto(frame)
+            st = spin.update_auto(frame, roi=roi)
 
             if touch is not None and time.time() - started >= 1.5:
                 for _x, _y, pressed in touch.poll():

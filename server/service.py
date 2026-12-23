@@ -216,18 +216,24 @@ class Handler(BaseHTTPRequestHandler):
                 if "?" in self.path else {}
             which = (query.get("top") or [None])[0]
             if which in ("server", "edge"):
-                STATE["top_mode"] = which
+                with POST_LOCK:
+                    if STATE.get("top_mode", "server") != which:
+                        TOP_SPIN.reset()
+                    STATE["top_mode"] = which
                 print(f"[模式] 顶部计圈 → {'服务端' if which == 'server' else '端侧'}"
                       f"（{which}）", flush=True)
-            self._send({"ok": True, "top_mode": STATE.get("top_mode", "server"),
-                        "top_turns": TOP_SPIN.status()})
+            with POST_LOCK:
+                mode = STATE.get("top_mode", "server")
+                status = TOP_SPIN.status()
+            self._send({"ok": True, "top_mode": mode, "top_turns": status})
             return
         if path == "/turns":                              # 顶部零件圈数：status / reset
             query = urllib.parse.parse_qs(self.path.split("?", 1)[1]) \
                 if "?" in self.path else {}
             action = (query.get("action") or ["status"])[0]
             if action in ("reset", "zero"):
-                TOP_SPIN.reset()
+                with POST_LOCK:
+                    TOP_SPIN.reset()
                 with LAST_LOCK:
                     LAST["top_turns"] = TOP_SPIN.status()
             self._send({"ok": True, "action": action, "top_turns": TOP_SPIN.status()})
@@ -324,6 +330,7 @@ class Handler(BaseHTTPRequestHandler):
         if image is None:
             self._send({"ok": False, "error": "帧里的图像解不开"}, 400)
             return
+        spin_epoch = TOP_SPIN.epoch
         job = self._run_pipeline(image)
         if job.error:
             self._send({"ok": False, "error": f"推理失败：{job.error}"}, 500)
@@ -361,13 +368,12 @@ class Handler(BaseHTTPRequestHandler):
             except Exception as error:                    # 判定失败不能拖垮整帧推理
                 print(f"[罗盘] 判定失败：{type(error).__name__}: {error}")
             # 顶部零件（top）红点计圈：在 top 框里找红点，绕框中心的角度逐帧累加。
-            # 树莓派那边暂时不接，只写进 /state 和日志，先在这边把数看出来。
             try:
                 names = STATE.get("names") or {}
-                top_box = next((item[:4] for item in boxes
-                                if names.get(int(item[4])) == "top"), None)
                 if STATE.get("top_mode", "server") == "server":
-                    top_state = TOP_SPIN.update(image, top_box)
+                    parts = [(names.get(int(item[4])), item[:4]) for item in boxes]
+                    top_state = TOP_SPIN.update_frame(image, parts, STAGE_ZONE["rect"],
+                                                      image_info["seq"], spin_epoch)
                 else:                     # 端侧直接算：服务端不算，只报当前模式
                     top_state = TOP_SPIN.status()
                     top_state["mode"] = "edge"
@@ -672,8 +678,8 @@ def main() -> int:
         except Exception as error:
             print(f"[手部] 初始化失败（不影响主流程）：{error}")
             Handler.hand = None
+    STAGE_ZONE["rect"] = tuple(args.stage_zone) if args.stage_zone else None
     if args.stage_weights:
-        STAGE_ZONE["rect"] = tuple(args.stage_zone) if args.stage_zone else None
         load_stage_model(args.stage_weights, args.device, args.imgsz)
         if STAGE_ZONE["rect"]:
             print(f"[阶段模型] 只采信装配区 {STAGE_ZONE['rect']} 内的框")

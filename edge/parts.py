@@ -55,6 +55,7 @@ class PartTracker:
         self.next_id = 1
         self.error = ""
         self.last_cost_ms = 0.0                # 上次 YOLO 的耗时，用来在状态栏显示
+        self.observations = []
         self.last_seq = 0                      # 最近一次提交给电脑的帧号（远程后端才有）
         self._hold: dict[int, tuple] = {}      # 类别 → (框, 置信度, 时间)：短时兜底用
         self.hold_seconds = 0.4                # 单帧漏检/回包丢了，框最多多留这么久
@@ -97,6 +98,7 @@ class PartTracker:
         轨迹号一路涨（实测就是这个现象）。先把各条轨迹外推到"现在"拿到预测位置，
         再按距离从小到大贪心配对即可。
         """
+        self.observations = []
         if not self.enabled:
             return
         now = time.time()
@@ -136,6 +138,9 @@ class PartTracker:
                 kept.append((box, cls_id, conf))
         detections = kept
 
+        # 质检只使用本轮实测框，避免轨迹平滑和预测造成面积窗口偏移。
+        self.observations = [dict(box=box, name=self.names.get(int(cls)), conf=float(conf))
+                             for box, cls, conf in detections]
         if not self.track:                     # 完全关闭跟踪：只记录这一轮原始检测
             self._raw = [{"box": (int(b[0]), int(b[1]), int(b[2]), int(b[3])),
                           "name": self.names.get(int(cls), f"cls{int(cls)}"),
