@@ -518,3 +518,76 @@ def compass_side(image, box, score_threshold: float = COMPASS_RING_SCORE):
             and outer / radius >= COMPASS_RING_MIN_RADIUS
             and score >= score_threshold)
     return ("back" if ring else "front"), float(score)
+
+
+# ============================================================================
+# 完整性测量（第三版）：和"标定模板"比相似度
+# ============================================================================
+# 前两版都在"分割零件"上栽跟头：金属件旁边的铜盘、托盘反光都会进阈值，
+# 同一颗件读数能从 5900 跳到 21600（阈值动 10 就变 50%）。
+# 第三版不再分割，改成**模板匹配**：
+#   · 标定时把零件框（外扩 10%）缩成 128×128 存成模板；
+#   · 之后每帧从同样规则的位置取一块略大的图（±8% 搜索余量），
+#     在模板上做归一化互相关（TM_CCOEFF_NORMED），取最高分；
+#   · 相似度对整体亮度/对比度不敏感，只有"零件长相变了"才会掉。
+# 判定沿用现场口径：偏差 = (1 - 相似度) × 100%，超过容差（默认 3%）算不合格。
+PART_TEMPLATE_SIZE = 128
+PART_TEMPLATE_PAD = 0.10        # 模板取框外扩 10%
+PART_TEMPLATE_SEARCH = 0.08     # 搜索余量 ±8%（吃掉框抖动和一点点尺度变化）
+
+
+class PartTemplate:
+    """一个零件的模板相似度检查器：learn() 一次，之后每帧 score()。"""
+
+    def __init__(self, size: int = PART_TEMPLATE_SIZE):
+        self.size = int(size)
+        self.template = None
+        self.center = None
+        self.frame_size = None
+        self.pos_tol = DEFAULT_POS_TOL
+
+    @property
+    def calibrated(self) -> bool:
+        return self.template is not None
+
+    # ------------------------------------------------------------ 取图
+    def _patch(self, image, box, pad: float):
+        x1, y1, x2, y2 = (float(v) for v in box)
+        w, h = x2 - x1, y2 - y1
+        if w < 8 or h < 8:
+            return None
+        X1 = max(0, int(round(x1 - w * pad)))
+        Y1 = max(0, int(round(y1 - h * pad)))
+        X2 = min(image.shape[1], int(round(x2 + w * pad)))
+        Y2 = min(image.shape[0], int(round(y2 + h * pad)))
+        crop = image[Y1:Y2, X1:X2]
+        return crop if crop.size else None
+
+    def _small(self, crop, size):
+        gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY) if crop.ndim == 3 else crop
+        gray = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(4, 4)).apply(gray)
+        return cv2.resize(gray, (size, size), interpolation=cv2.INTER_AREA)
+
+    # ------------------------------------------------------------ 标定
+    def learn(self, image, box) -> bool:
+        crop = self._patch(image, box, PART_TEMPLATE_PAD)
+        if crop is None:
+            return False
+        self.template = self._small(crop, self.size)
+        return True
+
+    # ------------------------------------------------------------ 打分
+    def score(self, image, box) -> float:
+        """返回相似度 0~1（0 = 没比成）。"""
+        if self.template is None:
+            return 0.0
+        crop = self._patch(image, box, PART_TEMPLATE_PAD + PART_TEMPLATE_SEARCH)
+        if crop is None:
+            return 0.0
+        side = int(round(self.size * (1.0 + 2.0 * PART_TEMPLATE_SEARCH)))
+        small = self._small(crop, side)
+        if small.shape[0] < self.size or small.shape[1] < self.size:
+            return 0.0
+        best = cv2.matchTemplate(small, self.template, cv2.TM_CCOEFF_NORMED)
+        _min, max_val, _min_loc, _max_loc = cv2.minMaxLoc(best)
+        return float(max_val)
