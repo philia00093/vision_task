@@ -235,12 +235,16 @@ class RemoteRunner:
     def hand_box(self):
         """电脑端 MediaPipe 给的手框（尾部 6 字节压缩传回来的），没有就是 None。"""
         with self._lock:
+            if time.time() - self._boxes_time > self.stale_after:
+                return None
             box = (self.result or {}).get("hand_box")
         return box
 
     @property
     def hand(self):
         with self._lock:
+            if time.time() - self._boxes_time > self.stale_after:
+                return None
             return self.result.get("hand")
 
     @property
@@ -648,12 +652,17 @@ class YoloRunner:
         canvas[dy:dy + new_h, dx:dx + new_w] = resized
         blob = cv2.dnn.blobFromImage(canvas, 1 / 255.0, (size, size),
                                      swapRB=True, crop=False)
-        pred = np.squeeze(np.asarray(self.ort.run(None, {self.ort_input: blob})[0]))
+        return self._decode(self.ort.run(None, {self.ort_input: blob})[0], dx, dy, scale)
+
+    def _decode(self, output, dx, dy, scale):
+        pred = np.asarray(output)
+        if pred.ndim == 3 and pred.shape[0] == 1:
+            pred = pred[0]
+        expected = 4 + len(self.names)
         if pred.ndim != 2:
             raise RuntimeError(f"不认识的 ONNX 输出形状 {pred.shape}")
-        if pred.shape[0] < pred.shape[1]:
+        if pred.shape[1] not in (6, expected) and pred.shape[0] in (6, expected):
             pred = pred.T
-        expected = 4 + len(self.names)
         if pred.shape[1] == 6:                    # end-to-end：x1,y1,x2,y2,conf,cls（已 NMS）
             out = []
             for row in pred:
@@ -676,9 +685,14 @@ class YoloRunner:
         rects = np.stack([cx - bw / 2, cy - bh / 2, bw, bh], 1)[keep]
         scores_kept = best[keep]
         classes_kept = cls_ids[keep]
-        indices = cv2.dnn.NMSBoxes(rects.tolist(), scores_kept.tolist(), self.conf, self.iou)
+        indices = []
+        for cls in np.unique(classes_kept):
+            group = np.flatnonzero(classes_kept == cls)
+            kept = cv2.dnn.NMSBoxes(rects[group].tolist(), scores_kept[group].tolist(),
+                                    self.conf, self.iou)
+            indices.extend(group[np.asarray(kept, dtype=int).ravel()])
         out = []
-        for index in np.array(indices).flatten():
+        for index in sorted(indices, key=lambda i: -scores_kept[i]):
             x, y, w, h = rects[index]
             out.append(((x - dx) / scale, (y - dy) / scale,
                         (x + w - dx) / scale, (y + h - dy) / scale,
@@ -698,32 +712,4 @@ class YoloRunner:
         blob = cv2.dnn.blobFromImage(canvas, 1 / 255.0, (size, size),
                                      swapRB=True, crop=False)
         self.net.setInput(blob)
-        pred = np.squeeze(self.net.forward())
-        if pred.ndim != 2:
-            raise RuntimeError(f"不认识的 ONNX 输出形状 {pred.shape}")
-        if pred.shape[0] < pred.shape[1]:                       # (4+nc, N) → (N, 4+nc)
-            pred = pred.T
-        expected = 4 + len(self.names)
-        if pred.shape[1] != expected:
-            raise RuntimeError(
-                f"ONNX 输出列数 {pred.shape[1]}，期望 4+{len(self.names)}={expected}。"
-                "这个导出多半是 end-to-end（NMS 已内置）格式，需要按实际布局改解析："
-                f"实际形状 {pred.shape}")
-        cx, cy, bw, bh = pred[:, 0], pred[:, 1], pred[:, 2], pred[:, 3]
-        scores = pred[:, 4:]
-        cls_ids = scores.argmax(1)
-        best = scores[np.arange(len(scores)), cls_ids]
-        keep = best >= self.conf
-        if not np.any(keep):
-            return []
-        rects = np.stack([cx - bw / 2, cy - bh / 2, bw, bh], 1)[keep]
-        scores_kept = best[keep]
-        classes_kept = cls_ids[keep]
-        indices = cv2.dnn.NMSBoxes(rects.tolist(), scores_kept.tolist(), self.conf, self.iou)
-        out = []
-        for index in np.array(indices).flatten():
-            x, y, w, h = rects[index]
-            out.append(((x - dx) / scale, (y - dy) / scale,
-                        (x + w - dx) / scale, (y + h - dy) / scale,
-                        int(classes_kept[index]), float(scores_kept[index])))
-        return out
+        return self._decode(self.net.forward(), dx, dy, scale)

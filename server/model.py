@@ -52,6 +52,13 @@ def load_stage_model(weights: str, device: str, imgsz: int) -> None:
         pass
 
 
+def stage_id(index, names):
+    """下行协议按工序编号，模型类别的存储顺序可能不同。"""
+    label = names.get(int(index), "").strip().lower().replace("_", "")
+    return {"step0": 0, "step1": 1, "step2": 2, "step3": 3,
+            "complete": 4}.get(label, int(index))
+
+
 def infer_stage(image: np.ndarray, imgsz: int, conf: float, device: str):
     """跑阶段模型，返回置信度最高的那个 {'cls','conf','box'}；没模型/没检出返回 None。"""
     model = STAGE.get("model")
@@ -76,7 +83,7 @@ def infer_stage(image: np.ndarray, imgsz: int, conf: float, device: str):
             if not (zx <= cx <= zx + zw and zy <= cy <= zy + zh):
                 continue                     # 不在装配区里，不采信
         if best is None or float(cf) > best["conf"]:
-            best = {"cls": int(cls), "conf": float(cf), "box": (x1, y1, x2, y2)}
+            best = {"cls": stage_id(cls, STAGE["names"]), "conf": float(cf), "box": (x1, y1, x2, y2)}
     return best
 
 STATE = {"names": {}, "weights": "", "imgsz": 0, "device": "", "token": "",

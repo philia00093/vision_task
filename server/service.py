@@ -389,13 +389,15 @@ class Handler(BaseHTTPRequestHandler):
             stage = Handler.last_stage
             if STAGE.get("model") is not None:
                 Handler.stage_frame += 1
-                if Handler.stage_frame % max(1, Handler.stage_every) == 0:
+                if (Handler.stage_frame - 1) % max(1, Handler.stage_every) == 0:
                     stage = infer_stage(image, self.imgsz, self.stage_conf, self.device)
+                    if stage is not None:
+                        stage["sample_id"] = (Handler.stage_frame - 1) % 0xffffff + 1
                     Handler.last_stage = stage
             # 下行帧里电脑端说了算的三个字段（现在默认 0/全0/无，可用 POST /stage 临时改）
             step, flags, hand = STATE["step"], STATE["flags"], STATE["hand"]
             if stage is not None:
-                hand = {"cls": stage["cls"], "conf": stage["conf"], "box": stage["box"]}
+                hand = dict(stage)
         self._remember(image_info["jpeg"], image, boxes, round(cost, 2))
         if RECORDER.active:
             RECORDER.push(image)

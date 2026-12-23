@@ -57,6 +57,8 @@ def classes_in(detections, names, rect) -> dict[str, float]:
     for det in detections or []:
         # 现场传进来的是 PartTracker.tick() 的字典；离线测试用的是 6 元组
         if isinstance(det, dict):
+            if det.get("predicted"):
+                continue
             box, name, conf = det.get("box"), det.get("name"), float(det.get("conf") or 0.0)
             if box is None or name is None:
                 continue
@@ -145,23 +147,25 @@ class PartCounter:
         self.warn_seconds = float(warn_seconds)
         self._assembled_seen: dict[str, float] = {}
         self.warnings: list[str] = []
+        self.reset()
+
+    def reset(self) -> None:
+        self._assembled_seen.clear()
+        self.warnings.clear()
         now = time.time()
         # 开机先当作"都在托盘里"，否则第一帧还没检出就全算拿走 → 直接跳到第 3 步
         self._last_seen = {name: now for name in self.expected}
         # 从来没在物料区见过的零件**不算被拿走**：小件（top 铜帽）经常漏检，
         # 漏一次就当成"拿走了"会让步数提前跳（实测 step0 直接跳到 step2）。
         self._seen_once: set[str] = set()
-        self._unseen_since = {name: now for name in self.expected}
-
-    def reset(self) -> None:
-        for name in self._last_seen:
-            self._last_seen[name] = 0.0
 
     def update(self, detections, names, assembly_rect, material_rect, now=None):
         """返回 (stage, reason, score)。stage 是 "step0".."stepN"，认不出就是 "unknown"。"""
         now = time.time() if now is None else now
         in_material = classes_in(detections, names, material_rect)
         in_assembly = classes_in(detections, names, assembly_rect)
+        if material_rect is None or assembly_rect is None or not (in_material or in_assembly):
+            return UNKNOWN, "区域未锁定或没有实测零件", 0.0
         for name in in_assembly:
             self._assembled_seen[name] = now       # 装配区里见过的部件记一笔
         for name in in_material:
@@ -196,7 +200,15 @@ class PartCounter:
             # 盘还没拿，其它零件却不见了 —— 状态不成立
             return "unknown", f"盘还在物料区，但少了 {sorted(taken)}", 0.0
 
-        step = min(len(taken) - 1, len(self.expected) - 1)
+        step = -1
+        for name in ("base", "support", "compass", "top"):
+            if name not in taken or name in in_material:
+                break
+            if name in self.OBSERVABLE and name not in self._assembled_seen:
+                break
+            step += 1
+        if step < 0:
+            return UNKNOWN, "尚未确认底座到位", 0.0
         where = "装配区：" + ("、".join(sorted(self._assembled_seen)) or "无")
         confs = [in_material.get(n, in_assembly.get(n, 0.0)) for n in taken]
         score = min([c for c in confs if c > 0], default=0.0)
@@ -204,3 +216,19 @@ class PartCounter:
         if self.warnings:
             reason += " | ⚠ " + "；".join(self.warnings)
         return f"step{step}", reason, score
+
+def stage_number(result, default=-1):
+    label = str((result or {}).get("label", "")).lower().replace("_", "")
+    if label == "complete":
+        return 3
+    return int(label[-1]) if label in ("step0", "step1", "step2", "step3") else default
+
+
+def check_tray(label, detections, names, material_rect):
+    """实测仍在料盘的零件限制最高步骤。漏检本身不能提高步骤。"""
+    tray = classes_in(detections, names, material_rect)
+    number = stage_number({"label": label})
+    for part, limit in (("base", -1), ("support", 0), ("compass", 1), ("top", 2)):
+        if tray.get(part, 0) >= 0.5 and number > limit:
+            return UNKNOWN if limit < 0 else f"step{limit}"
+    return label

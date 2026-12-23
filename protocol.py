@@ -62,7 +62,7 @@
     8    4    cost_us       u32 服务端推理耗时（微秒，0=没报）
     12   80   det[4]        4 个检测槽，每槽 20 字节
     92   20   hand          手部槽（**预留**，每槽 20 字节，格式同检测槽）
-    112  4    step          u8 装配步数 0=未知，1~4=做到第几步；+ 3 字节 rsv
+    112  4    step          u8 装配步数 0=未知，1~4=做到第几步；+ 3 字节阶段推理编号（小端）
     116  8    flags         b0,b1,b2 各 u8（0/1，**3 组布尔**）+ 5 字节 rsv
     124  4    ack_seq       u32 **确认帧**：服务端已经处理完的这一帧（= 该图像的上行 seq）
     128  4    rcv_nxt       u32 累积确认：服务端收到的连续最高帧号
@@ -184,7 +184,7 @@ SLOT_SIZE = SLOT.size                        # 20
 
 # 结果帧头 12 字节：ref_seq, det_count, rsv×3, cost_us
 RESULT_HEAD = struct.Struct("<IBBBBI")
-STEP_BLOCK = struct.Struct("<4B")            # step + 3 字节保留
+STEP_BLOCK = struct.Struct("<4B")            # step + 24 位阶段推理编号（0 表示旧版）
 FLAG_BLOCK = struct.Struct("<8B")            # 3 组布尔 + 5 字节保留
 TAIL_SIZE = 16                               # 尾部 16 字节（前 10 字节现在是 ACK 字段）
 # 尾部 16 字节：ack_seq(4) + rcv_nxt(4) + win(2) + 压缩手框(4×u8, 单位 4px) + 2 保留
@@ -399,7 +399,8 @@ def encode_result_frame(ref_seq: int, detections=(), step: int = STEP_UNKNOWN,
     else:
         payload += _pack_slot(0, False, 0.0, None)
 
-    payload += STEP_BLOCK.pack(step & 0xFF, 0, 0, 0)
+    sample = int((hand or {}).get("sample_id", 0)) & 0xffffff
+    payload += STEP_BLOCK.pack(step & 0xff, *sample.to_bytes(3, "little"))
     payload += FLAG_BLOCK.pack(*[1 if flag else 0 for flag in flags], 0, 0, 0, 0, 0)
     # 尾部 6 个保留字节里塞一个压缩手框（4 个 u8，单位 4px）：检测槽被零件占满时，
     # 手框还能回给树莓派。全 0 表示"这一帧没有手"。
@@ -452,12 +453,16 @@ def parse_result_frame(frame: bytes) -> dict:
         if flag not in (0, 1):
             raise FrameError(f"布尔位只能是 0/1，收到 {flag}")
 
+    hand = _unpack_slot(hand_raw) if hand_raw[1] else None
+    sample = _s1 | (_s2 << 8) | (_s3 << 16)
+    if hand and sample:
+        hand["sample_id"] = sample
     return {"seq": info["seq"], "ref_seq": ref_seq, "det_count": det_count,
             "step": step, "flags": (b0, b1, b2),
             "ack_seq": int(ack_seq), "rcv_nxt": int(rcv_nxt), "win": int(win),
             "cost_us": cost_us, "cost_ms": cost_us / 1000.0,
             "detections": [_unpack_slot(slot) for slot in slots[:det_count]],
-            "hand": _unpack_slot(hand_raw) if hand_raw[1] else None,
+            "hand": hand,
             "hand_box": hand_box}
 
 

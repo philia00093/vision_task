@@ -33,7 +33,7 @@ from edge.hand import HandFeed, draw_keypoints
 from edge.imaging import contours_to_boxes, prepare_detect_input, save_image, take_right
 from edge.parts import PartTracker
 from edge.stage_match import CascadeStageMatcher, SiftStageMatcher, StageMatcher
-from edge.stage_parts import UNKNOWN, PartCounter, stage_from_parts
+from edge.stage_parts import UNKNOWN, PartCounter, stage_from_parts, stage_number, check_tray
 from edge.rod_dot import RodDot
 from edge.screw import NG, OK, RUNNING, ScrewTurns
 from edge.stage_worker import StageWorker
@@ -71,6 +71,11 @@ def commit_stage(history, window, now):
     """
     horizon = now - max(window, 0.1)
     while history and history[0][0] < horizon:
+        # 低帧率下保留最近一次独立推理，最长沿用模型的 3 秒遮挡宽限期。
+        if (len(history) <= 2 and all(item.get("method") == "model" for _, item in history)
+                and (len(history) == 1 or history[-1][0] >= horizon)
+                and now - history[0][0] < 3.0):
+            break
         history.popleft()
     if not history:
         return None
@@ -86,7 +91,7 @@ def commit_stage(history, window, now):
 
     label, items = max(votes.items(), key=lambda kv: (len(kv[1]), _score(kv[1][-1])))
     need = max(2, int(len(history) * 0.6 + 0.999))
-    if len(items) < need and len(history) > 1:
+    if len(items) < need:
         return None
     winner = dict(items[-1])
     scores = [_score(item) for item in items]
@@ -347,19 +352,19 @@ def main():
                           "；也可用 --stage-region 固定窗口")
                 # 识别放后台线程：主循环到点丢一帧就走，不等那 130ms
                 stage_worker = StageWorker(stage)
-                # 数零件定阶段：4 类零件里物料区少了几个就是第几步（比图像比对稳）
-                if tracker_parts is not None:
-                    part_counter = PartCounter(tracker_parts.names.values(),
-                                               memory=args.part_memory)
-                    if not args.no_part_check:
-                        # 缺陷识别 1：compass 的面积（偏导求轮廓）跟基准比，超 4% 判 NG
-                        area_check = AreaChecker("compass", tol=args.part_tol,
-                                                 window=args.part_window,
-                                                 calib=args.part_calib,
-                                                 ref=args.part_area_ref,
-                                                 pos_tol=args.part_pos_tol)
                 print(f"         匹配在后台线程跑（主循环不被卡）；"
                       f"识别异常会打在状态栏 stage error 上")
+            # 数零件定阶段：4 类零件里物料区少了几个就是第几步（比图像比对稳）
+            if tracker_parts is not None:
+                part_counter = PartCounter(tracker_parts.names.values(),
+                                           memory=args.part_memory)
+                if not args.no_part_check:
+                    # 缺陷识别 1：compass 的面积（偏导求轮廓）跟基准比，超 4% 判 NG
+                    area_check = AreaChecker("compass", tol=args.part_tol,
+                                             window=args.part_window,
+                                             calib=args.part_calib,
+                                             ref=args.part_area_ref,
+                                             pos_tol=args.part_pos_tol)
         # 阶段模型最近一次出结果的时间：模型和"数零件"不要混在同一票里
         last_model_ts = 0.0
 
@@ -595,6 +600,8 @@ def main():
     last_source = None               # 最近一次提交给模型的裁剪图（面积检查在它上面量）
     last_scale, last_offset = 1.0, (0.0, 0.0)
     stage_history = deque()          # 最近 --stage-window 秒的判定：(ts, 结果)
+    last_sample = None
+    last_confirmed = 0.0
     stage_last_ts = 0.0              # 上一次跑阶段识别的时间（0 = 立刻跑第一次）
 
     # ---- 数据采集按钮：图片落到 vision_yolo_train/images/parts/ ----
@@ -693,32 +700,11 @@ def main():
 
                 # ---------------- 零件：每 --yolo-interval 帧跑一次 YOLO + 每帧卡尔曼预测 ----
                 submitted_now = False
-                stage_num = -1
-                if stage_result is not None:
-                    _lab = str(stage_result.get("label") or "")
-                    if _lab.startswith("step") and _lab[4:].isdigit():
-                        stage_num = int(_lab[4:])
-                if stage_num < 0:
-                    stage_num = assembled_step
-                if time.time() < force_initial_until:
-                    stage_num = 0          # 刚点过"重置"：按初始状态处理
-                # 料盘（物料区）上还剩哪些件 —— 门控全部改成看这个
+                hands_kp = []
+                stage_num = stage_number(stage_result, assembled_step)
                 tray_names = set()
+                area_gate = screw_gate = False
                 _zone_mat = tracker_zones.region("物料区")
-                if _zone_mat is not None:
-                    mx_, my_, mw_, mh_ = _zone_mat
-                    for _d in detections:
-                        if _d.get("predicted"):
-                            continue
-                        _b = _d["box"]
-                        _cx = (_b[0] + _b[2]) * 0.5
-                        _cy = (_b[1] + _b[3]) * 0.5
-                        if mx_ <= _cx <= mx_ + mw_ and my_ <= _cy <= my_ + mh_:
-                            tray_names.add(_d["name"])
-                # 完整性：罗盘还在料盘上时才测
-                area_gate = "compass" in tray_names
-                # 计圈：支撑杆已经从料盘拿走、罗盘还在料盘上（正在装支撑杆）
-                screw_gate = ("compass" in tray_names and "support" not in tray_names)
                 hud_rows = []
                 hud_step = "待识别"
                 hud_done = 0
@@ -746,7 +732,7 @@ def main():
                             if source.size == 0:            # 裁到画面外了，退回整幅
                                 source, offset = view, (0.0, 0.0)
                             else:
-                                offset = (float(cx), float(cy))
+                                offset = (float(x0), float(y0))
                         else:
                             source, offset = view, (0.0, 0.0)
                         detect_input, detect_scale = prepare_detect_input(source, args.detect_width)
@@ -764,6 +750,21 @@ def main():
                                 tracker_parts.detect(detect_input, detect_scale, offset,
                                                      view_size=(view.shape[1], view.shape[0]))
                     detections = tracker_parts.tick()      # 每帧都跑：预测补框，显示才连贯
+                    # 料盘（物料区）上还剩哪些件 —— 门控全部改成看这个
+                    if _zone_mat is not None:
+                        mx_, my_, mw_, mh_ = _zone_mat
+                        for _d in detections:
+                            if _d.get("predicted"):
+                                continue
+                            _b = _d["box"]
+                            _cx = (_b[0] + _b[2]) * 0.5
+                            _cy = (_b[1] + _b[3]) * 0.5
+                            if mx_ <= _cx <= mx_ + mw_ and my_ <= _cy <= my_ + mh_:
+                                tray_names.add(_d["name"])
+                    # 完整性：罗盘还在料盘上时才测
+                    area_gate = "compass" in tray_names
+                    # 计圈：支撑杆已经从料盘拿走、罗盘还在料盘上（正在装支撑杆）
+                    screw_gate = ("compass" in tray_names and "support" not in tray_names)
                     # ---- 手部：肤色分割 + 卡尔曼跟踪，并把"手在各区域的占比"写回区域状态 ----
                     hands = []
                     keypoints = []
@@ -949,6 +950,9 @@ def main():
                                 # 一键回到初始状态
                                 assembled_step = 0
                                 stage_history.clear()
+                                last_model_ts = 0.0
+                                if part_counter is not None:
+                                    part_counter.reset()
                                 stage_result = None
                                 side_result = None
                                 overall_verdict = None
@@ -982,14 +986,10 @@ def main():
                                     _th.Thread(target=_rec_start, daemon=True).start()
                                 continue
                             if jx1 <= tx <= jx2 and jy1 <= ty <= jy2:
-                                # 总判定：所有检验连续错误不超过 10 帧，且步骤到 step3
-                                stage_num = -1
-                                if stage_result is not None:
-                                    lab = str(stage_result.get("label") or "")
-                                    if lab.startswith("step") and lab[4:].isdigit():
-                                        stage_num = int(lab[4:])
-                                if stage_num < 0:
-                                    stage_num = assembled_step
+                                stage_num = stage_number(stage_result)
+                                if tracker_parts is not None and stage_num >= 3:
+                                    label = check_tray("step3", detections, tracker_parts.names, _zone_mat)
+                                    stage_num = stage_number({"label": label})
                                 # 只看**按下这一刻**的最终状态：完整性合格、罗盘正面、步骤到 step3
                                 bad = []
                                 if integrity_locked is not None:
@@ -1006,7 +1006,7 @@ def main():
                                 elif side_result[0] != "front":
                                     bad.append("罗盘装反")
                                 if stage_num < 3:
-                                    bad.append(f"步骤只到 step{stage_num}")
+                                    bad.append("当前步骤未确认" if stage_num < 0 else f"步骤只到 step{stage_num}")
                                 if bad:
                                     overall_verdict = "不合格"
                                     print(f"[判定] 不合格：{'；'.join(bad)}", flush=True)
@@ -1041,7 +1041,7 @@ def main():
                                 screw.rod_point = (cx_, cy_)
                 # 计转交给手部关键点：手掌方向跟着手转，比找杆/框心稳
                 if screw is not None and screw.running and hands_kp:
-                    screw.update_hand(hands_kp[0], now=now_stage)
+                    screw.update_hand(hands_kp[0], now=time.time())
                 if False and screw is not None and screw.running:
                     # ROI 选择顺序（这是之前圈数一直 0 的根因：support 常常检不到）：
                     #   ① 命令行固定的 --screw-roi
@@ -1231,10 +1231,12 @@ def main():
                 # 只裁装配区那一块图，跟零件框无关；用时间而不是帧数当间隔，
                 # 帧率高低都不会让识别变得忽快忽慢。
                 # 「连续 1 秒识别」：窗口内的判定要**多数一致**才采纳，单帧抖一下不会翻牌。
-                if detect and stage_worker is not None:
+                if detect and stage_worker is not None and time.time() >= force_initial_until:
                     now_stage = time.time()
                     # 后台线程算完的结果先收进来（不阻塞主循环）
                     for _stamp, _fresh in stage_worker.drain():
+                        if _stamp < force_initial_until or _stamp <= last_model_ts:
+                            continue
                         stage_history.append((_stamp, _fresh))
                         stage_cost = _fresh.get("cost_ms", stage_cost)
                     if now_stage - stage_last_ts >= max(args.stage_period, 0.05):
@@ -1247,16 +1249,23 @@ def main():
                         material_rect = tracker_zones.region("物料区")
                         # ① 先看阶段模型（电脑端 best(2).pt，类别 step_0..step_3/complete）：
                         #    结果由服务端放在下行帧的预留槽里回来，cls=阶段号。
+                        counted = None
+                        if part_counter is not None and region is not None:
+                            counted = part_counter.update(
+                                detections, tracker_parts.names, region, material_rect)
                         model_hit = None
                         remote = (tracker_parts.runner.remote
                                   if tracker_parts is not None else None)
-                        if remote is not None and remote.hand:
-                            cls = int(remote.hand.get("cls", -1))
+                        hit = remote.hand if remote is not None else None
+                        sample = hit.get("sample_id") if hit else None
+                        if hit and (sample is None or sample != last_sample):
+                            last_sample = sample
+                            cls = int(hit.get("cls", -1))
                             step_names = {0: "step0", 1: "step1", 2: "step2",
                                           3: "step3", 4: "complete"}
                             if cls in step_names:
                                 try:      # conf 从二进制槽里来，保险起见转成数字
-                                    conf = float(remote.hand.get("conf", 0.0) or 0.0)
+                                    conf = float(hit.get("conf", 0.0) or 0.0)
                                 except (TypeError, ValueError):
                                     conf = 0.0
                                 # 注意顺序要和下面 `rule_stage, rule_reason, rule_score = model_hit`
@@ -1267,16 +1276,25 @@ def main():
                                 last_model_ts = now_stage
                         if model_hit is not None:
                             rule_stage, rule_reason, rule_score = model_hit
+                            checked = check_tray(rule_stage, detections, tracker_parts.names, material_rect)
+                            if checked != rule_stage:
+                                rule_reason += f" / tray: {rule_stage} -> {checked}"
+                                rule_stage = checked
+                            if stage_history and stage_history[-1][1].get("method") != "model":
+                                stage_history.clear()
                         elif now_stage - last_model_ts < 3.0:
                             # 阶段模型刚才还在出结果，这会儿没框（可能被挡一下）：
                             # 保持上次结论，别让"数零件"插进来把标签打回 unknown
                             rule_stage = None
-                        elif part_counter is not None and region is not None:
-                            rule_stage, rule_reason, rule_score = part_counter.update(
-                                detections, tracker_parts.names, region, material_rect)
+                        elif counted is not None:
+                            rule_stage, rule_reason, rule_score = counted
+                            if rule_stage == UNKNOWN and stage is not None and not hand_present:
+                                rule_stage = None
                         elif tracker_parts is not None and region is not None:
                             rule_stage, rule_reason, rule_score = stage_from_parts(
                                 detections, tracker_parts.names, region, material_rect)
+                        elif stage is not None and region is not None:
+                            rule_stage = None
                         if rule_stage is not None:
                             stage_history.append((now_stage, {
                                 "label": rule_stage, "raw_label": rule_stage,
@@ -1284,7 +1302,7 @@ def main():
                                 "method": ("model" if model_hit is not None else "parts"),
                                 "kp": 0, "note": rule_reason}))
                             stage_cost = 0.0
-                        elif region is not None:
+                        elif region is not None and now_stage - last_model_ts >= 3:
                             # 参考图是 /save 存下来的"上传裁剪图"（900x500），
                             # 所以现场也要用同一块做匹配，否则坐标系对不上。
                             crop = args.upload_crop
@@ -1304,7 +1322,7 @@ def main():
                             method = committed.get("method")
                             if method == "nn":
                                 extra = f"距离 {committed.get('dist', 0.0):.3f}"
-                            elif method == "parts":
+                            elif method in ("parts", "model"):
                                 extra = committed.get("note", "")
                             else:
                                 extra = f"内点 {committed.get('inliers', 0)}"
@@ -1316,6 +1334,9 @@ def main():
                                   f"关键点 {committed.get('kp', 0)}，"
                                   f"{stage_cost:.0f}ms）", flush=True)
                         stage_result = committed
+                        last_confirmed = now_stage
+                    elif now_stage - last_confirmed >= max(3.0, args.stage_window):
+                        stage_result = None
 
                 # ---- 手遮住物料区 = 这一次装配完成，锁定当前阶段 ----
                 if detect and tracker_parts is not None:
@@ -1323,12 +1344,9 @@ def main():
                     covered = bool(material and material.get("box") is not None
                                    and material.get("occluded"))
                     if covered and not material_occluded and stage_result is not None:
-                        label = stage_result.get("label") or ""
-                        if label.startswith("step") and label[4:].isdigit():
-                            number = int(label[4:])
-                            if number > assembled_step:
-                                assembled_step = number
-                                print(f"[装配] 手遮物料区 → 第 {number} 步完成", flush=True)
+                        number = stage_number(stage_result)
+                        if number > assembled_step:
+                            assembled_step = number
                     material_occluded = covered
 
                 # ---- 选要显示的帧：有同步结果就用"结果对应的那一帧"，否则用最新帧 ----
